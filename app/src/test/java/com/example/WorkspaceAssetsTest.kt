@@ -7,7 +7,7 @@ import org.junit.Test
 class WorkspaceAssetsTest {
 
   @Test
-  fun `all seven bundled python assets are generated in build directory`() {
+  fun `all seven bundled python assets exist in src main assets`() {
     val expected = listOf(
       "main3.py",
       "homor_rudp.py",
@@ -18,11 +18,11 @@ class WorkspaceAssetsTest {
       "requirements.txt",
     )
     val candidates = listOf(
-      File("build/generated/assets/syncPythonAssets/python_files"),
-      File("app/build/generated/assets/syncPythonAssets/python_files"),
+      File("src/main/assets/python_files"),
+      File("app/src/main/assets/python_files"),
     )
     val dir = candidates.firstOrNull { it.exists() }
-    assertTrue("Generated python_files assets folder must exist", dir != null)
+    assertTrue("src/main/assets/python_files folder must exist", dir != null)
     expected.forEach { name ->
       val f = File(dir, name)
       assertTrue("Missing asset $name at ${f.absolutePath}", f.exists() && f.length() > 0L)

@@ -9,39 +9,6 @@ plugins {
   id("com.chaquo.python")
 }
 
-abstract class SyncPythonAssetsTask : DefaultTask() {
-  @get:InputDirectory
-  abstract val sourceDir: DirectoryProperty
-
-  @get:OutputDirectory
-  abstract val outputDir: DirectoryProperty
-
-  @TaskAction
-  fun sync() {
-    val src = sourceDir.get().asFile
-    val dst = File(outputDir.get().asFile, "python_files")
-    dst.mkdirs()
-    val mapping = mapOf(
-      "main3_8cbc07b1.py" to "main3.py",
-      "homor_rudp_5f88471f.py" to "homor_rudp.py",
-      "message_ids_6dec88b6.py" to "message_ids.py",
-      "data_pb2_70445411.py" to "data_pb2.py",
-      "StartMatch_pb2_2c60405d.py" to "StartMatch_pb2.py",
-      "thunderFF_pb2_74fb495e.py" to "thunderFF_pb2.py",
-      "requirements_ca3d4c55.txt" to "requirements.txt",
-    )
-    mapping.forEach { (fromName, toName) ->
-      val srcFile = File(src, fromName)
-      require(srcFile.exists()) { "Missing Python asset: ${srcFile.absolutePath}" }
-      srcFile.copyTo(File(dst, toName), overwrite = true)
-    }
-  }
-}
-
-val syncPythonAssets by tasks.registering(SyncPythonAssetsTask::class) {
-  sourceDir.set(rootProject.layout.projectDirectory.dir("public/assets/aistudio"))
-}
-
 android {
   namespace = "com.example"
   compileSdk { version = release(36) { minorApiLevel = 1 } }
@@ -105,15 +72,6 @@ android {
   dependenciesInfo {
     includeInApk = false
     includeInBundle = true
-  }
-}
-
-androidComponents {
-  onVariants { variant ->
-    variant.sources.assets?.addGeneratedSourceDirectory(
-      syncPythonAssets,
-      SyncPythonAssetsTask::outputDir,
-    )
   }
 }
 
