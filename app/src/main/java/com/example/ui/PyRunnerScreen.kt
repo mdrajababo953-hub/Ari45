@@ -46,16 +46,6 @@ import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.text.selection.SelectionContainer
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.Send
-import androidx.compose.material.icons.filled.ArrowDownward
-import androidx.compose.material.icons.filled.PersonRemove
-import androidx.compose.material.icons.filled.PictureInPictureAlt
-import androidx.compose.material.icons.filled.PlayArrow
-import androidx.compose.material.icons.filled.Refresh
-import androidx.compose.material.icons.filled.Stop
-import androidx.compose.material.icons.filled.SystemUpdate
-import androidx.compose.material.icons.filled.Terminal
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -90,6 +80,7 @@ import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
@@ -218,7 +209,7 @@ fun PyRunnerScreen(
       containerColor = MaterialTheme.colorScheme.surface,
       icon = {
         Icon(
-          imageVector = Icons.Default.SystemUpdate,
+          painter = painterResource(R.drawable.ic_system_update),
           contentDescription = null,
           tint = SignalAmber,
           modifier = Modifier.size(34.dp),
@@ -406,7 +397,7 @@ private fun CyberHeaderStrip(
           contentAlignment = Alignment.Center,
         ) {
           Icon(
-            imageVector = Icons.Default.Terminal,
+            painter = painterResource(R.drawable.ic_terminal),
             contentDescription = null,
             tint = statusColor,
             modifier = Modifier.size(16.dp),
@@ -472,7 +463,7 @@ private fun CyberHeaderStrip(
         ),
       ) {
         Icon(
-          imageVector = Icons.Default.PictureInPictureAlt,
+          painter = painterResource(R.drawable.ic_floating_window),
           contentDescription = stringResource(R.string.cd_floating_toggle),
           modifier = Modifier.size(20.dp),
         )
@@ -517,7 +508,7 @@ private fun NeonPillActionRow(
       ),
     ) {
       Icon(
-        imageVector = Icons.Default.PlayArrow,
+        painter = painterResource(R.drawable.ic_play_arrow),
         contentDescription = stringResource(R.string.cd_start),
         modifier = Modifier.size(18.dp),
       )
@@ -553,7 +544,7 @@ private fun NeonPillActionRow(
       ),
     ) {
       Icon(
-        imageVector = Icons.Default.Stop,
+        painter = painterResource(R.drawable.ic_stop),
         contentDescription = stringResource(R.string.cd_stop),
         modifier = Modifier.size(18.dp),
       )
@@ -580,7 +571,7 @@ private fun NeonPillActionRow(
       ),
     ) {
       Icon(
-        imageVector = Icons.Default.Refresh,
+        painter = painterResource(R.drawable.ic_refresh),
         contentDescription = stringResource(R.string.cd_restart),
         modifier = Modifier.size(17.dp),
       )
@@ -664,7 +655,7 @@ private fun CyberTerminalStage(
               .testTag("delete_account_button"),
           ) {
             Icon(
-              imageVector = Icons.Default.PersonRemove,
+              painter = painterResource(R.drawable.ic_person_remove),
               contentDescription = stringResource(R.string.cd_delete_account),
               tint = SignalCrimson,
               modifier = Modifier.size(18.dp),
@@ -723,7 +714,7 @@ private fun CyberTerminalStage(
             contentColor = ElectricCyan,
           ) {
             Icon(
-              imageVector = Icons.Default.ArrowDownward,
+              painter = painterResource(R.drawable.ic_arrow_downward),
               contentDescription = stringResource(R.string.cd_scroll_bottom),
             )
           }
@@ -815,7 +806,7 @@ private fun CyberCommandDock(
         ),
       ) {
         Icon(
-          imageVector = Icons.AutoMirrored.Filled.Send,
+          painter = painterResource(R.drawable.ic_send),
           contentDescription = stringResource(R.string.cd_send),
           modifier = Modifier.size(19.dp),
         )
