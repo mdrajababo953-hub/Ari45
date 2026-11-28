@@ -1,0 +1,711 @@
+package com.example.service
+
+import android.annotation.SuppressLint
+import android.content.Context
+import android.graphics.Color
+import android.graphics.PixelFormat
+import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
+import android.os.Build
+import android.os.Handler
+import android.os.Looper
+import android.provider.Settings
+import android.text.InputType
+import android.text.SpannableStringBuilder
+import android.util.TypedValue
+import android.view.Gravity
+import android.view.KeyEvent
+import android.view.MotionEvent
+import android.view.View
+import android.view.ViewConfiguration
+import android.view.WindowManager
+import android.view.inputmethod.EditorInfo
+import android.view.inputmethod.InputMethodManager
+import android.widget.EditText
+import android.widget.FrameLayout
+import android.widget.LinearLayout
+import android.widget.ScrollView
+import android.widget.TextView
+import androidx.core.content.res.ResourcesCompat
+import com.example.R
+import com.example.python.AnsiParser
+import com.example.python.PythonRuntimeManager
+import com.example.python.RunnerStatus
+import kotlin.math.abs
+import kotlin.math.roundToInt
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+
+class FloatingOverlayController(private val context: Context) {
+
+  private val windowManager = context.getSystemService(Context.WINDOW_SERVICE) as WindowManager
+  private val mainHandler = Handler(Looper.getMainLooper())
+  private val touchSlop = ViewConfiguration.get(context).scaledTouchSlop
+
+  private var scope: CoroutineScope? = null
+  private var stateJob: Job? = null
+
+  private var rootContainer: FrameLayout? = null
+  private var bubbleView: FrameLayout? = null
+  private var bubbleGlyph: TextView? = null
+  private var bubbleLed: View? = null
+
+  private var terminalPanel: LinearLayout? = null
+  private var panelHeaderBar: LinearLayout? = null
+  private var panelLed: View? = null
+  private var panelTitle: TextView? = null
+  private var onOffButton: TextView? = null
+  private var terminalScroll: ScrollView? = null
+  private var terminalText: TextView? = null
+  private var commandInput: EditText? = null
+
+  private var layoutParams: WindowManager.LayoutParams? = null
+  private var isExpanded = false
+  private var isShowing = false
+  private var bubbleX = dp(18)
+  private var bubbleY = dp(160)
+  private var panelX = dp(16)
+  private var panelY = dp(110)
+
+  private val dimBubbleRunnable = Runnable {
+    if (!isExpanded && isShowing) {
+      bubbleView?.animate()
+        ?.alpha(0.28f)
+        ?.scaleX(0.88f)
+        ?.scaleY(0.88f)
+        ?.setDuration(320L)
+        ?.start()
+    }
+  }
+
+  fun isOverlayShowing(): Boolean = isShowing
+
+  fun show() {
+    if (isShowing) {
+      wakeBubble()
+      return
+    }
+    if (!Settings.canDrawOverlays(context)) return
+
+    mainHandler.post {
+      if (isShowing || !Settings.canDrawOverlays(context)) return@post
+      buildViews()
+      val overlayType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+        WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
+      } else {
+        @Suppress("DEPRECATION")
+        WindowManager.LayoutParams.TYPE_PHONE
+      }
+
+      val params = WindowManager.LayoutParams(
+        WindowManager.LayoutParams.WRAP_CONTENT,
+        WindowManager.LayoutParams.WRAP_CONTENT,
+        overlayType,
+        WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+          WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
+          WindowManager.LayoutParams.FLAG_WATCH_OUTSIDE_TOUCH or
+          WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+        PixelFormat.TRANSLUCENT,
+      ).apply {
+        gravity = Gravity.TOP or Gravity.START
+        x = bubbleX
+        y = bubbleY
+      }
+      layoutParams = params
+
+      try {
+        windowManager.addView(rootContainer, params)
+        isShowing = true
+        isExpanded = false
+        PythonRuntimeManager.setOverlayVisible(true)
+        startObservingState()
+        scheduleAutoDim()
+      } catch (_: Throwable) {
+        cleanupViews()
+      }
+    }
+  }
+
+  fun hide() {
+    mainHandler.post {
+      if (!isShowing) return@post
+      mainHandler.removeCallbacks(dimBubbleRunnable)
+      hideKeyboardAndClearFocus()
+      try {
+        rootContainer?.let { windowManager.removeViewImmediate(it) }
+      } catch (_: Throwable) {
+      }
+      cleanupViews()
+      isShowing = false
+      isExpanded = false
+      PythonRuntimeManager.setOverlayVisible(false)
+    }
+  }
+
+  private fun cleanupViews() {
+    stateJob?.cancel()
+    stateJob = null
+    scope?.cancel()
+    scope = null
+    rootContainer = null
+    bubbleView = null
+    bubbleGlyph = null
+    bubbleLed = null
+    terminalPanel = null
+    panelHeaderBar = null
+    panelLed = null
+    panelTitle = null
+    onOffButton = null
+    terminalScroll = null
+    terminalText = null
+    commandInput = null
+    layoutParams = null
+  }
+
+  @SuppressLint("ClickableViewAccessibility")
+  private fun buildViews() {
+    val monoFont = try {
+      ResourcesCompat.getFont(context, R.font.jetbrains_mono) ?: Typeface.MONOSPACE
+    } catch (_: Exception) {
+      Typeface.MONOSPACE
+    }
+    val displayFont = try {
+      ResourcesCompat.getFont(context, R.font.space_grotesk) ?: Typeface.DEFAULT_BOLD
+    } catch (_: Exception) {
+      Typeface.DEFAULT_BOLD
+    }
+
+    val container = FrameLayout(context).apply {
+      setOnTouchListener { _, event ->
+        if (event.action == MotionEvent.ACTION_OUTSIDE && isExpanded) {
+          setOverlayFocusable(false)
+        }
+        false
+      }
+    }
+
+    // 1. Collapsed Floating Bubble
+    val bubbleSize = dp(56)
+    val bubble = FrameLayout(context).apply {
+      layoutParams = FrameLayout.LayoutParams(bubbleSize, bubbleSize)
+      background = GradientDrawable().apply {
+        shape = GradientDrawable.OVAL
+        setColor(Color.parseColor("#EE0E1422"))
+        setStroke(dp(2), Color.parseColor("#22D3EE"))
+      }
+      elevation = dp(10).toFloat()
+    }
+
+    val glyph = TextView(context).apply {
+      text = ">_"
+      typeface = monoFont
+      setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
+      setTextColor(Color.parseColor("#22D3EE"))
+      gravity = Gravity.CENTER
+      layoutParams = FrameLayout.LayoutParams(
+        FrameLayout.LayoutParams.MATCH_PARENT,
+        FrameLayout.LayoutParams.MATCH_PARENT,
+      )
+    }
+    bubble.addView(glyph)
+
+    val led = View(context).apply {
+      val s = dp(10)
+      layoutParams = FrameLayout.LayoutParams(s, s, Gravity.TOP or Gravity.END).apply {
+        topMargin = dp(6)
+        marginEnd = dp(6)
+      }
+      background = GradientDrawable().apply {
+        shape = GradientDrawable.OVAL
+        setColor(Color.parseColor("#34D399"))
+      }
+    }
+    bubble.addView(led)
+
+    attachDragAndClick(
+      target = bubble,
+      isPanelHeader = false,
+      onClick = {
+        wakeBubble()
+        expandToTerminal()
+      },
+    )
+
+    // 2. Expanded Mini Terminal
+    val dm = context.resources.displayMetrics
+    val panelW = minOf(dm.widthPixels - dp(24), dp(330))
+    val panelH = minOf((dm.heightPixels * 0.56f).roundToInt(), dp(380))
+
+    val panel = LinearLayout(context).apply {
+      orientation = LinearLayout.VERTICAL
+      visibility = View.GONE
+      layoutParams = FrameLayout.LayoutParams(panelW, panelH)
+      background = GradientDrawable().apply {
+        shape = GradientDrawable.RECTANGLE
+        cornerRadius = dp(16).toFloat()
+        setColor(Color.parseColor("#F4090D16"))
+        setStroke(dp(2), Color.parseColor("#22D3EE"))
+      }
+      elevation = dp(14).toFloat()
+    }
+
+    // Top small draggable header item + On/Off + Minimize + Close
+    val header = LinearLayout(context).apply {
+      orientation = LinearLayout.HORIZONTAL
+      gravity = Gravity.CENTER_VERTICAL
+      setPadding(dp(10), dp(8), dp(8), dp(8))
+      background = GradientDrawable().apply {
+        shape = GradientDrawable.RECTANGLE
+        cornerRadii = floatArrayOf(
+          dp(16).toFloat(), dp(16).toFloat(),
+          dp(16).toFloat(), dp(16).toFloat(),
+          0f, 0f, 0f, 0f,
+        )
+        setColor(Color.parseColor("#151E30"))
+      }
+    }
+
+    val gripDot = TextView(context).apply {
+      text = "⋮⋮"
+      setTextColor(Color.parseColor("#64748B"))
+      setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+      setPadding(0, 0, dp(6), 0)
+    }
+    header.addView(gripDot)
+
+    val pLed = View(context).apply {
+      val s = dp(9)
+      layoutParams = LinearLayout.LayoutParams(s, s).apply { marginEnd = dp(6) }
+      background = GradientDrawable().apply {
+        shape = GradientDrawable.OVAL
+        setColor(Color.parseColor("#34D399"))
+      }
+    }
+    header.addView(pLed)
+
+    val titleTv = TextView(context).apply {
+      text = "PyRunner"
+      typeface = displayFont
+      setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+      setTextColor(Color.parseColor("#F1F5F9"))
+      layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+    }
+    header.addView(titleTv)
+
+    val toggleBtn = TextView(context).apply {
+      text = "ON"
+      typeface = displayFont
+      setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+      setTextColor(Color.parseColor("#002819"))
+      setPadding(dp(10), dp(5), dp(10), dp(5))
+      background = GradientDrawable().apply {
+        cornerRadius = dp(8).toFloat()
+        setColor(Color.parseColor("#34D399"))
+      }
+      setOnClickListener {
+        val status = PythonRuntimeManager.runnerStatus.value
+        if (status == RunnerStatus.RUNNING || status == RunnerStatus.INSTALLING) {
+          PythonRuntimeManager.stopPythonSession(context, keepOverlayIfShowing = true)
+        } else {
+          PythonRuntimeManager.startPythonSession(context)
+        }
+      }
+    }
+    header.addView(toggleBtn)
+
+    val minBtn = TextView(context).apply {
+      text = "─"
+      typeface = Typeface.DEFAULT_BOLD
+      setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+      setTextColor(Color.parseColor("#22D3EE"))
+      gravity = Gravity.CENTER
+      setPadding(dp(10), dp(4), dp(8), dp(4))
+      setOnClickListener { collapseToBubble() }
+    }
+    header.addView(minBtn)
+
+    val closeBtn = TextView(context).apply {
+      text = "✕"
+      typeface = Typeface.DEFAULT_BOLD
+      setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+      setTextColor(Color.parseColor("#94A3B8"))
+      gravity = Gravity.CENTER
+      setPadding(dp(6), dp(4), dp(6), dp(4))
+      setOnClickListener {
+        PythonRuntimeManager.setFloatingModePreference(false)
+        hide()
+      }
+    }
+    header.addView(closeBtn)
+
+    attachDragAndClick(
+      target = header,
+      isPanelHeader = true,
+      onClick = {},
+    )
+    panel.addView(header)
+
+    // Live ANSI Terminal Output
+    val scroll = ScrollView(context).apply {
+      layoutParams = LinearLayout.LayoutParams(
+        LinearLayout.LayoutParams.MATCH_PARENT,
+        0,
+        1f,
+      )
+      setPadding(dp(6), dp(5), dp(6), dp(5))
+      setBackgroundColor(Color.parseColor("#04070E"))
+    }
+    val outTv = TextView(context).apply {
+      typeface = monoFont
+      setTextSize(TypedValue.COMPLEX_UNIT_SP, 7.6f)
+      setTextColor(Color.parseColor("#E2E8F0"))
+      setLineSpacing(dp(1).toFloat(), 1f)
+      layoutParams = FrameLayout.LayoutParams(
+        FrameLayout.LayoutParams.MATCH_PARENT,
+        FrameLayout.LayoutParams.WRAP_CONTENT,
+      )
+    }
+    scroll.addView(outTv)
+    panel.addView(scroll)
+
+    // Bottom Command Bar
+    val inputRow = LinearLayout(context).apply {
+      orientation = LinearLayout.HORIZONTAL
+      gravity = Gravity.CENTER_VERTICAL
+      setPadding(dp(8), dp(6), dp(8), dp(8))
+      setBackgroundColor(Color.parseColor("#0E1422"))
+    }
+
+    val promptPrefix = TextView(context).apply {
+      text = "›"
+      typeface = monoFont
+      setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
+      setTextColor(Color.parseColor("#22D3EE"))
+      setPadding(dp(2), 0, dp(6), 0)
+    }
+    inputRow.addView(promptPrefix)
+
+    val edit = EditText(context).apply {
+      hint = context.getString(R.string.command_hint)
+      setHintTextColor(Color.parseColor("#64748B"))
+      setTextColor(Color.parseColor("#F1F5F9"))
+      typeface = monoFont
+      setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+      isSingleLine = true
+      inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+      imeOptions = EditorInfo.IME_ACTION_SEND
+      setPadding(dp(8), dp(6), dp(8), dp(6))
+      background = GradientDrawable().apply {
+        cornerRadius = dp(8).toFloat()
+        setColor(Color.parseColor("#151E30"))
+        setStroke(dp(1), Color.parseColor("#23304A"))
+      }
+      layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+
+      setOnTouchListener { v, ev ->
+        if (ev.action == MotionEvent.ACTION_UP) {
+          setOverlayFocusable(true)
+          v.requestFocus()
+          val imm = context.getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager
+          imm.showSoftInput(v, InputMethodManager.SHOW_IMPLICIT)
+        }
+        false
+      }
+
+      setOnEditorActionListener { _, actionId, _ ->
+        if (actionId == EditorInfo.IME_ACTION_SEND || actionId == EditorInfo.IME_ACTION_DONE) {
+          submitOverlayCommand()
+          true
+        } else {
+          false
+        }
+      }
+
+      setOnKeyListener { _, keyCode, event ->
+        if (keyCode == KeyEvent.KEYCODE_BACK && event.action == KeyEvent.ACTION_UP) {
+          hideKeyboardAndClearFocus()
+          true
+        } else {
+          false
+        }
+      }
+    }
+    inputRow.addView(edit)
+
+    val sendBtn = TextView(context).apply {
+      text = "Send"
+      typeface = displayFont
+      setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+      setTextColor(Color.parseColor("#00242B"))
+      setPadding(dp(12), dp(8), dp(12), dp(8))
+      layoutParams = LinearLayout.LayoutParams(
+        LinearLayout.LayoutParams.WRAP_CONTENT,
+        LinearLayout.LayoutParams.WRAP_CONTENT,
+      ).apply { marginStart = dp(6) }
+      background = GradientDrawable().apply {
+        cornerRadius = dp(8).toFloat()
+        setColor(Color.parseColor("#22D3EE"))
+      }
+      setOnClickListener { submitOverlayCommand() }
+    }
+    inputRow.addView(sendBtn)
+
+    panel.addView(inputRow)
+
+    container.addView(bubble)
+    container.addView(panel)
+
+    rootContainer = container
+    bubbleView = bubble
+    bubbleGlyph = glyph
+    bubbleLed = led
+    terminalPanel = panel
+    panelHeaderBar = header
+    panelLed = pLed
+    panelTitle = titleTv
+    onOffButton = toggleBtn
+    terminalScroll = scroll
+    terminalText = outTv
+    commandInput = edit
+  }
+
+  private fun submitOverlayCommand() {
+    val edit = commandInput ?: return
+    val text = edit.text?.toString() ?: ""
+    val status = PythonRuntimeManager.runnerStatus.value
+    val running = status == RunnerStatus.RUNNING || status == RunnerStatus.INSTALLING
+    if (!running && text.isBlank()) {
+      hideKeyboardAndClearFocus()
+      return
+    }
+    edit.setText("")
+    PythonRuntimeManager.sendCommand(context, text)
+    hideKeyboardAndClearFocus()
+  }
+
+  private fun setOverlayFocusable(focusable: Boolean) {
+    val params = layoutParams ?: return
+    val root = rootContainer ?: return
+    val newFlags = if (focusable) {
+      (params.flags and WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE.inv()) or
+        WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
+        WindowManager.LayoutParams.FLAG_WATCH_OUTSIDE_TOUCH
+    } else {
+      params.flags or
+        WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+        WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
+        WindowManager.LayoutParams.FLAG_WATCH_OUTSIDE_TOUCH
+    }
+    if (params.flags != newFlags) {
+      params.flags = newFlags
+      try {
+        windowManager.updateViewLayout(root, params)
+      } catch (_: Throwable) {
+      }
+    }
+  }
+
+  private fun hideKeyboardAndClearFocus() {
+    commandInput?.let { edit ->
+      edit.clearFocus()
+      val imm = context.getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager
+      imm.hideSoftInputFromWindow(edit.windowToken, 0)
+    }
+    setOverlayFocusable(false)
+  }
+
+  private fun expandToTerminal() {
+    mainHandler.removeCallbacks(dimBubbleRunnable)
+    isExpanded = true
+    bubbleView?.visibility = View.GONE
+    terminalPanel?.visibility = View.VISIBLE
+    layoutParams?.let { params ->
+      params.x = panelX
+      params.y = panelY
+      try {
+        rootContainer?.let { windowManager.updateViewLayout(it, params) }
+      } catch (_: Throwable) {
+      }
+    }
+    terminalScroll?.post { terminalScroll?.fullScroll(View.FOCUS_DOWN) }
+  }
+
+  private fun collapseToBubble() {
+    hideKeyboardAndClearFocus()
+    isExpanded = false
+    terminalPanel?.visibility = View.GONE
+    bubbleView?.visibility = View.VISIBLE
+    layoutParams?.let { params ->
+      params.x = bubbleX
+      params.y = bubbleY
+      try {
+        rootContainer?.let { windowManager.updateViewLayout(it, params) }
+      } catch (_: Throwable) {
+      }
+    }
+    wakeBubble()
+    scheduleAutoDim()
+  }
+
+  private fun wakeBubble() {
+    mainHandler.removeCallbacks(dimBubbleRunnable)
+    bubbleView?.animate()
+      ?.alpha(1f)
+      ?.scaleX(1f)
+      ?.scaleY(1f)
+      ?.setDuration(150L)
+      ?.start()
+  }
+
+  private fun scheduleAutoDim() {
+    mainHandler.removeCallbacks(dimBubbleRunnable)
+    if (!isExpanded && isShowing) {
+      mainHandler.postDelayed(dimBubbleRunnable, 5_000L)
+    }
+  }
+
+  @SuppressLint("ClickableViewAccessibility")
+  private fun attachDragAndClick(
+    target: View,
+    isPanelHeader: Boolean,
+    onClick: () -> Unit,
+  ) {
+    var downX = 0
+    var downY = 0
+    var touchStartRawX = 0f
+    var touchStartRawY = 0f
+    var dragging = false
+
+    target.setOnTouchListener { _, event ->
+      val params = layoutParams ?: return@setOnTouchListener false
+      val root = rootContainer ?: return@setOnTouchListener false
+      when (event.actionMasked) {
+        MotionEvent.ACTION_DOWN -> {
+          if (!isPanelHeader) wakeBubble()
+          downX = params.x
+          downY = params.y
+          touchStartRawX = event.rawX
+          touchStartRawY = event.rawY
+          dragging = false
+          true
+        }
+        MotionEvent.ACTION_MOVE -> {
+          val dx = (event.rawX - touchStartRawX).roundToInt()
+          val dy = (event.rawY - touchStartRawY).roundToInt()
+          if (!dragging && (abs(dx) > touchSlop || abs(dy) > touchSlop)) {
+            dragging = true
+          }
+          if (dragging) {
+            val dm = context.resources.displayMetrics
+            val maxW = (dm.widthPixels - dp(56)).coerceAtLeast(dp(60))
+            val maxH = (dm.heightPixels - dp(80)).coerceAtLeast(dp(80))
+            val nx = (downX + dx).coerceIn(0, maxW)
+            val ny = (downY + dy).coerceIn(dp(24), maxH)
+            params.x = nx
+            params.y = ny
+            if (isPanelHeader) {
+              panelX = nx
+              panelY = ny
+            } else {
+              bubbleX = nx
+              bubbleY = ny
+            }
+            try {
+              windowManager.updateViewLayout(root, params)
+            } catch (_: Throwable) {
+            }
+          }
+          true
+        }
+        MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+          if (!dragging && event.actionMasked == MotionEvent.ACTION_UP) {
+            onClick()
+          } else if (!isPanelHeader) {
+            scheduleAutoDim()
+          }
+          true
+        }
+        else -> false
+      }
+    }
+  }
+
+  private fun startObservingState() {
+    scope?.cancel()
+    val newScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    scope = newScope
+
+    stateJob = newScope.launch {
+      launch {
+        PythonRuntimeManager.runnerStatus.collect { status ->
+          updateStatusAppearance(status)
+        }
+      }
+      launch {
+        PythonRuntimeManager.terminalLines.collect { lines ->
+          val tv = terminalText ?: return@collect
+          val scroll = terminalScroll ?: return@collect
+          val recent = if (lines.size > 120) lines.takeLast(120) else lines
+          val combined = SpannableStringBuilder()
+          recent.forEachIndexed { idx, line ->
+            combined.append(AnsiParser.parseToSpannable(line.rawText))
+            if (idx < recent.lastIndex) {
+              combined.append('\n')
+            }
+          }
+          tv.text = combined
+          if (isExpanded) {
+            scroll.post { scroll.fullScroll(View.FOCUS_DOWN) }
+          }
+          delay(60L)
+        }
+      }
+    }
+  }
+
+  private fun updateStatusAppearance(status: RunnerStatus) {
+    val active = status == RunnerStatus.RUNNING || status == RunnerStatus.INSTALLING
+    val ledColor = when (status) {
+      RunnerStatus.IDLE -> Color.parseColor("#22D3EE")
+      RunnerStatus.INSTALLING -> Color.parseColor("#FBBF24")
+      RunnerStatus.RUNNING -> Color.parseColor("#34D399")
+      RunnerStatus.STOPPED -> Color.parseColor("#94A3B8")
+      RunnerStatus.ERROR -> Color.parseColor("#FB7185")
+    }
+
+    (bubbleLed?.background as? GradientDrawable)?.setColor(ledColor)
+    (panelLed?.background as? GradientDrawable)?.setColor(ledColor)
+    (bubbleView?.background as? GradientDrawable)?.setStroke(dp(2), ledColor)
+    (terminalPanel?.background as? GradientDrawable)?.setStroke(dp(2), ledColor)
+    bubbleGlyph?.setTextColor(ledColor)
+
+    panelTitle?.text = when (status) {
+      RunnerStatus.IDLE -> "PyRunner · Ready"
+      RunnerStatus.INSTALLING -> "PyRunner · Installing"
+      RunnerStatus.RUNNING -> "PyRunner · Running"
+      RunnerStatus.STOPPED -> "PyRunner · Stopped"
+      RunnerStatus.ERROR -> "PyRunner · Error"
+    }
+
+    onOffButton?.apply {
+      if (active) {
+        text = "OFF"
+        setTextColor(Color.parseColor("#FFFFFF"))
+        (background as? GradientDrawable)?.setColor(Color.parseColor("#FB7185"))
+      } else {
+        text = "ON"
+        setTextColor(Color.parseColor("#002819"))
+        (background as? GradientDrawable)?.setColor(Color.parseColor("#34D399"))
+      }
+    }
+  }
+
+  private fun dp(value: Int): Int {
+    return (value * context.resources.displayMetrics.density).roundToInt()
+  }
+}

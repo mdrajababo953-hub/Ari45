@@ -1,0 +1,26 @@
+<resources>
+    <string name="app_name">PyRunner</string>
+    <string name="start_button">START</string>
+    <string name="stop_button">STOP</string>
+    <string name="restart_button">RESTART</string>
+    <string name="send_command">Send</string>
+    <string name="command_hint">Enter command…</string>
+    <string name="status_idle">Ready</string>
+    <string name="status_installing">Preparing…</string>
+    <string name="status_running">Running</string>
+    <string name="status_stopped">Stopped</string>
+    <string name="status_error">Error</string>
+    <string name="floating_window">Floating Window</string>
+    <string name="floating_on">Float ON</string>
+    <string name="floating_off">Float OFF</string>
+    <string name="notification_channel_name">Background Runner</string>
+    <string name="notification_channel_desc">Keeps the terminal session and floating window active in the background.</string>
+    <string name="notification_action_stop">Stop</string>
+    <string name="notification_action_float">Floating Window</string>
+    <string name="cd_start">Start</string>
+    <string name="cd_stop">Stop</string>
+    <string name="cd_restart">Restart</string>
+    <string name="cd_send">Send command</string>
+    <string name="cd_scroll_bottom">Scroll to bottom</string>
+    <string name="cd_floating_toggle">Toggle floating window</string>
+</resources>
