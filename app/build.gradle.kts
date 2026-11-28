@@ -19,7 +19,7 @@ android {
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 
     ndk {
-      abiFilters.addAll(listOf("arm64-v8a", "x86_64"))
+      abiFilters.addAll(listOf("arm64-v8a", "x86_64", "armeabi-v7a"))
     }
   }
 
@@ -52,9 +52,6 @@ android {
       signingConfig = signingConfigs.getByName("release")
     }
     debug {
-      isMinifyEnabled = true
-      isShrinkResources = true
-      proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
       // Do not remove or modify this signingConfig assignment. It is necessary for Android apps in
       // AI Studio.
       signingConfig = signingConfigs.getByName("debugConfig")
@@ -67,18 +64,6 @@ android {
   buildFeatures {
     compose = true
     buildConfig = true
-  }
-  packaging {
-    resources {
-      excludes += listOf(
-        "META-INF/*.version",
-        "META-INF/*.kotlin_module",
-        "META-INF/versions/**",
-        "kotlin/**",
-        "DebugProbesKt.bin",
-        "**/*.kotlin_builtins",
-      )
-    }
   }
   testOptions { unitTests { isIncludeAndroidResources = true } }
   dependenciesInfo {
@@ -98,6 +83,7 @@ chaquopy {
       install("protobuf")
       install("requests")
       install("aiohttp")
+      install("flask")
     }
   }
 }
@@ -113,8 +99,8 @@ dependencies {
   // implementation(libs.androidx.camera.core)
   // implementation(libs.androidx.camera.lifecycle)
   // implementation(libs.androidx.camera.view)
-  // implementation(libs.androidx.compose.material.icons.core)
-  // implementation(libs.androidx.compose.material.icons.extended)
+  implementation(libs.androidx.compose.material.icons.core)
+  implementation(libs.androidx.compose.material.icons.extended)
   implementation(libs.androidx.compose.material3)
   implementation(libs.androidx.compose.ui)
   implementation(libs.androidx.compose.ui.graphics)

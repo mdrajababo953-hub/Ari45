@@ -16,6 +16,7 @@ import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.horizontalScroll
@@ -46,6 +47,15 @@ import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.Send
+import androidx.compose.material.icons.filled.ArrowDownward
+import androidx.compose.material.icons.filled.PersonRemove
+import androidx.compose.material.icons.filled.PictureInPictureAlt
+import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Stop
+import androidx.compose.material.icons.filled.SystemUpdate
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -77,6 +87,7 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
@@ -209,7 +220,7 @@ fun PyRunnerScreen(
       containerColor = MaterialTheme.colorScheme.surface,
       icon = {
         Icon(
-          painter = painterResource(R.drawable.ic_system_update),
+          imageVector = Icons.Default.SystemUpdate,
           contentDescription = null,
           tint = SignalAmber,
           modifier = Modifier.size(34.dp),
@@ -271,31 +282,44 @@ fun PyRunnerScreen(
     Box(
       modifier = Modifier
         .fillMaxSize()
-        .background(
-          Brush.radialGradient(
-            colors = listOf(
-              ElectricCyan.copy(alpha = orbBreath),
-              CyberViolet.copy(alpha = orbBreath * 0.65f),
-              Color.Transparent,
-            ),
-            center = Offset(180f, 160f),
-            radius = 950f,
-          )
-        )
-        .background(
-          Brush.radialGradient(
-            colors = listOf(
-              NeonEmerald.copy(alpha = orbBreath * 0.7f),
-              NeonMagenta.copy(alpha = orbBreath * 0.4f),
-              Color.Transparent,
-            ),
-            center = Offset(900f, 1600f),
-            radius = 1100f,
-          )
-        )
-        .padding(innerPadding)
-        .padding(horizontal = 10.dp, vertical = 8.dp),
     ) {
+      Image(
+        painter = painterResource(R.drawable.img_cyber_backdrop_1795872181792),
+        contentDescription = null,
+        contentScale = ContentScale.Crop,
+        modifier = Modifier
+          .fillMaxSize()
+          .alpha(0.32f),
+      )
+
+      Box(
+        modifier = Modifier
+          .fillMaxSize()
+          .background(
+            Brush.radialGradient(
+              colors = listOf(
+                ElectricCyan.copy(alpha = orbBreath),
+                CyberViolet.copy(alpha = orbBreath * 0.65f),
+                Color.Transparent,
+              ),
+              center = Offset(180f, 160f),
+              radius = 950f,
+            )
+          )
+          .background(
+            Brush.radialGradient(
+              colors = listOf(
+                NeonEmerald.copy(alpha = orbBreath * 0.7f),
+                NeonMagenta.copy(alpha = orbBreath * 0.4f),
+                Color.Transparent,
+              ),
+              center = Offset(900f, 1600f),
+              radius = 1100f,
+            )
+          )
+          .padding(innerPadding)
+          .padding(horizontal = 10.dp, vertical = 8.dp),
+      ) {
       Column(
         modifier = Modifier
           .fillMaxSize()
@@ -334,6 +358,7 @@ fun PyRunnerScreen(
           onValueChange = viewModel::onCommandInputChange,
           onSend = viewModel::sendCurrentCommand,
         )
+      }
       }
     }
   }
@@ -390,17 +415,16 @@ private fun CyberHeaderStrip(
       ) {
         Box(
           modifier = Modifier
-            .size(30.dp)
+            .size(34.dp)
             .clip(CircleShape)
-            .background(statusColor.copy(alpha = 0.16f))
-            .border(1.dp, statusColor.copy(alpha = 0.65f), CircleShape),
+            .border(1.5.dp, statusColor, CircleShape),
           contentAlignment = Alignment.Center,
         ) {
-          Icon(
-            painter = painterResource(R.drawable.ic_terminal),
-            contentDescription = null,
-            tint = statusColor,
-            modifier = Modifier.size(16.dp),
+          Image(
+            painter = painterResource(R.drawable.app_icon_fg_1795872182028),
+            contentDescription = stringResource(R.string.app_name),
+            contentScale = ContentScale.Crop,
+            modifier = Modifier.fillMaxSize(),
           )
         }
         Spacer(modifier = Modifier.width(10.dp))
@@ -463,7 +487,7 @@ private fun CyberHeaderStrip(
         ),
       ) {
         Icon(
-          painter = painterResource(R.drawable.ic_floating_window),
+          imageVector = Icons.Default.PictureInPictureAlt,
           contentDescription = stringResource(R.string.cd_floating_toggle),
           modifier = Modifier.size(20.dp),
         )
@@ -508,7 +532,7 @@ private fun NeonPillActionRow(
       ),
     ) {
       Icon(
-        painter = painterResource(R.drawable.ic_play_arrow),
+        imageVector = Icons.Default.PlayArrow,
         contentDescription = stringResource(R.string.cd_start),
         modifier = Modifier.size(18.dp),
       )
@@ -544,7 +568,7 @@ private fun NeonPillActionRow(
       ),
     ) {
       Icon(
-        painter = painterResource(R.drawable.ic_stop),
+        imageVector = Icons.Default.Stop,
         contentDescription = stringResource(R.string.cd_stop),
         modifier = Modifier.size(18.dp),
       )
@@ -571,7 +595,7 @@ private fun NeonPillActionRow(
       ),
     ) {
       Icon(
-        painter = painterResource(R.drawable.ic_refresh),
+        imageVector = Icons.Default.Refresh,
         contentDescription = stringResource(R.string.cd_restart),
         modifier = Modifier.size(17.dp),
       )
@@ -655,7 +679,7 @@ private fun CyberTerminalStage(
               .testTag("delete_account_button"),
           ) {
             Icon(
-              painter = painterResource(R.drawable.ic_person_remove),
+              imageVector = Icons.Default.PersonRemove,
               contentDescription = stringResource(R.string.cd_delete_account),
               tint = SignalCrimson,
               modifier = Modifier.size(18.dp),
@@ -714,7 +738,7 @@ private fun CyberTerminalStage(
             contentColor = ElectricCyan,
           ) {
             Icon(
-              painter = painterResource(R.drawable.ic_arrow_downward),
+              imageVector = Icons.Default.ArrowDownward,
               contentDescription = stringResource(R.string.cd_scroll_bottom),
             )
           }
@@ -806,7 +830,7 @@ private fun CyberCommandDock(
         ),
       ) {
         Icon(
-          painter = painterResource(R.drawable.ic_send),
+          imageVector = Icons.AutoMirrored.Filled.Send,
           contentDescription = stringResource(R.string.cd_send),
           modifier = Modifier.size(19.dp),
         )
