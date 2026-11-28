@@ -25,6 +25,7 @@ data class PyRunnerUiState(
   val hasOverlayPermission: Boolean = false,
   val elapsedSeconds: Long = 0L,
   val commandInput: String = "",
+  val updateTelegramUrl: String? = null,
 ) {
   val isRunningOrInstalling: Boolean
     get() = runnerStatus == RunnerStatus.RUNNING || runnerStatus == RunnerStatus.INSTALLING
@@ -46,6 +47,7 @@ class PyRunnerViewModel(application: Application) : AndroidViewModel(application
       overlayPermissionFlow,
       elapsedSecondsFlow,
       commandInputFlow,
+      PythonRuntimeManager.updateTelegramUrl,
     ) { values ->
       val status = values[0] as RunnerStatus
       val detail = values[1] as String
@@ -57,6 +59,7 @@ class PyRunnerViewModel(application: Application) : AndroidViewModel(application
       val hasPerm = values[6] as Boolean
       val elapsed = values[7] as Long
       val input = values[8] as String
+      val updateUrl = values[9] as String?
       PyRunnerUiState(
         runnerStatus = status,
         statusDetail = detail,
@@ -67,6 +70,7 @@ class PyRunnerViewModel(application: Application) : AndroidViewModel(application
         hasOverlayPermission = hasPerm,
         elapsedSeconds = elapsed,
         commandInput = input,
+        updateTelegramUrl = updateUrl,
       )
     }.stateIn(
       scope = viewModelScope,
@@ -106,6 +110,14 @@ class PyRunnerViewModel(application: Application) : AndroidViewModel(application
 
   fun restartSession() {
     PythonRuntimeManager.restartPythonSession(getApplication())
+  }
+
+  fun deleteAccounts() {
+    PythonRuntimeManager.deleteAccountsFile(getApplication())
+  }
+
+  fun dismissUpdatePrompt() {
+    PythonRuntimeManager.dismissUpdatePrompt()
   }
 
   fun toggleFloatingOverlay() {

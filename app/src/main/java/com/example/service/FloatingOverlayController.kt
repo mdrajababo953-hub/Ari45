@@ -2,10 +2,12 @@ package com.example.service
 
 import android.annotation.SuppressLint
 import android.content.Context
+import android.content.Intent
 import android.graphics.Color
 import android.graphics.PixelFormat
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.net.Uri
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
@@ -29,6 +31,7 @@ import android.widget.TextView
 import androidx.core.content.res.ResourcesCompat
 import com.example.R
 import com.example.python.AnsiParser
+import com.example.python.IntegrityGuard
 import com.example.python.PythonRuntimeManager
 import com.example.python.RunnerStatus
 import kotlin.math.abs
@@ -62,7 +65,10 @@ class FloatingOverlayController(private val context: Context) {
   private var onOffButton: TextView? = null
   private var terminalScroll: ScrollView? = null
   private var terminalText: TextView? = null
+  private var updateBanner: LinearLayout? = null
+  private var updateJoinButton: TextView? = null
   private var commandInput: EditText? = null
+  private var currentUpdateUrl: String? = null
 
   private var layoutParams: WindowManager.LayoutParams? = null
   private var isExpanded = false
@@ -86,6 +92,7 @@ class FloatingOverlayController(private val context: Context) {
   fun isOverlayShowing(): Boolean = isShowing
 
   fun show() {
+    if (!IntegrityGuard.verifyOrExit(context)) return
     if (isShowing) {
       wakeBubble()
       return
@@ -163,7 +170,10 @@ class FloatingOverlayController(private val context: Context) {
     onOffButton = null
     terminalScroll = null
     terminalText = null
+    updateBanner = null
+    updateJoinButton = null
     commandInput = null
+    currentUpdateUrl = null
     layoutParams = null
   }
 
@@ -289,9 +299,9 @@ class FloatingOverlayController(private val context: Context) {
     header.addView(pLed)
 
     val titleTv = TextView(context).apply {
-      text = "PyRunner"
+      text = context.getString(R.string.app_name)
       typeface = displayFont
-      setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+      setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
       setTextColor(Color.parseColor("#F1F5F9"))
       layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
     }
@@ -349,6 +359,70 @@ class FloatingOverlayController(private val context: Context) {
       onClick = {},
     )
     panel.addView(header)
+
+    // Update Required Banner (visible when ck.txt contains a Telegram link)
+    val banner = LinearLayout(context).apply {
+      orientation = LinearLayout.VERTICAL
+      visibility = View.GONE
+      setPadding(dp(10), dp(8), dp(10), dp(8))
+      setBackgroundColor(Color.parseColor("#2A180D"))
+    }
+    val bannerTitle = TextView(context).apply {
+      text = context.getString(R.string.update_title)
+      typeface = displayFont
+      setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+      setTextColor(Color.parseColor("#FBBF24"))
+    }
+    banner.addView(bannerTitle)
+
+    val bannerMsg = TextView(context).apply {
+      text = context.getString(R.string.update_message)
+      setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
+      setTextColor(Color.parseColor("#F1F5F9"))
+      setPadding(0, dp(2), 0, dp(6))
+    }
+    banner.addView(bannerMsg)
+
+    val bannerActions = LinearLayout(context).apply {
+      orientation = LinearLayout.HORIZONTAL
+      gravity = Gravity.CENTER_VERTICAL
+    }
+    val joinBtn = TextView(context).apply {
+      text = context.getString(R.string.update_join_telegram)
+      typeface = displayFont
+      setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+      setTextColor(Color.parseColor("#00242B"))
+      setPadding(dp(10), dp(6), dp(10), dp(6))
+      background = GradientDrawable().apply {
+        cornerRadius = dp(8).toFloat()
+        setColor(Color.parseColor("#22D3EE"))
+      }
+      setOnClickListener {
+        val targetUrl = currentUpdateUrl
+        if (!targetUrl.isNullOrBlank()) {
+          try {
+            val viewIntent = Intent(Intent.ACTION_VIEW, Uri.parse(targetUrl)).apply {
+              addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            context.startActivity(viewIntent)
+          } catch (_: Throwable) {
+          }
+        }
+      }
+    }
+    bannerActions.addView(joinBtn)
+
+    val dismissBannerBtn = TextView(context).apply {
+      text = context.getString(R.string.update_close)
+      typeface = displayFont
+      setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
+      setTextColor(Color.parseColor("#94A3B8"))
+      setPadding(dp(12), dp(6), dp(8), dp(6))
+      setOnClickListener { PythonRuntimeManager.dismissUpdatePrompt() }
+    }
+    bannerActions.addView(dismissBannerBtn)
+    banner.addView(bannerActions)
+    panel.addView(banner)
 
     // Live ANSI Terminal Output
     val scroll = ScrollView(context).apply {
@@ -471,6 +545,8 @@ class FloatingOverlayController(private val context: Context) {
     onOffButton = toggleBtn
     terminalScroll = scroll
     terminalText = outTv
+    updateBanner = banner
+    updateJoinButton = joinBtn
     commandInput = edit
   }
 
@@ -647,6 +723,19 @@ class FloatingOverlayController(private val context: Context) {
         }
       }
       launch {
+        PythonRuntimeManager.updateTelegramUrl.collect { tgUrl ->
+          currentUpdateUrl = tgUrl
+          if (!tgUrl.isNullOrBlank()) {
+            updateBanner?.visibility = View.VISIBLE
+            if (!isExpanded && isShowing) {
+              expandToTerminal()
+            }
+          } else {
+            updateBanner?.visibility = View.GONE
+          }
+        }
+      }
+      launch {
         PythonRuntimeManager.terminalLines.collect { lines ->
           val tv = terminalText ?: return@collect
           val scroll = terminalScroll ?: return@collect
@@ -684,12 +773,13 @@ class FloatingOverlayController(private val context: Context) {
     (terminalPanel?.background as? GradientDrawable)?.setStroke(dp(2), ledColor)
     bubbleGlyph?.setTextColor(ledColor)
 
+    val appLabel = context.getString(R.string.app_name)
     panelTitle?.text = when (status) {
-      RunnerStatus.IDLE -> "PyRunner · Ready"
-      RunnerStatus.INSTALLING -> "PyRunner · Installing"
-      RunnerStatus.RUNNING -> "PyRunner · Running"
-      RunnerStatus.STOPPED -> "PyRunner · Stopped"
-      RunnerStatus.ERROR -> "PyRunner · Error"
+      RunnerStatus.IDLE -> "$appLabel · Ready"
+      RunnerStatus.INSTALLING -> "$appLabel · Installing"
+      RunnerStatus.RUNNING -> "$appLabel · Running"
+      RunnerStatus.STOPPED -> "$appLabel · Stopped"
+      RunnerStatus.ERROR -> "$appLabel · Error"
     }
 
     onOffButton?.apply {

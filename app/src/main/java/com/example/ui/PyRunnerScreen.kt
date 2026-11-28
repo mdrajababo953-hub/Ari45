@@ -1,6 +1,7 @@
 package com.example.ui
 
 import android.Manifest
+import android.app.Activity
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
@@ -48,11 +49,15 @@ import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.ArrowDownward
+import androidx.compose.material.icons.filled.PersonRemove
 import androidx.compose.material.icons.filled.PictureInPictureAlt
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Stop
+import androidx.compose.material.icons.filled.SystemUpdate
 import androidx.compose.material.icons.filled.Terminal
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -63,6 +68,7 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SmallFloatingActionButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -99,6 +105,7 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.example.R
+import com.example.python.IntegrityGuard
 import com.example.python.RunnerStatus
 import com.example.python.TerminalLine
 import com.example.ui.theme.CyberViolet
@@ -118,6 +125,10 @@ fun PyRunnerScreen(
   val context = LocalContext.current
   val lifecycleOwner = LocalLifecycleOwner.current
   val imeBottomPx = WindowInsets.ime.getBottom(LocalDensity.current)
+
+  LaunchedEffect(Unit) {
+    IntegrityGuard.verifyOrExit(context, context as? Activity)
+  }
 
   val overlaySettingsLauncher =
     rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) {
@@ -201,6 +212,66 @@ fun PyRunnerScreen(
     end = Offset(glowPhase + 620f, 620f),
   )
 
+  state.updateTelegramUrl?.let { telegramUrl ->
+    AlertDialog(
+      onDismissRequest = viewModel::dismissUpdatePrompt,
+      containerColor = MaterialTheme.colorScheme.surface,
+      icon = {
+        Icon(
+          imageVector = Icons.Default.SystemUpdate,
+          contentDescription = null,
+          tint = SignalAmber,
+          modifier = Modifier.size(34.dp),
+        )
+      },
+      title = {
+        Text(
+          text = stringResource(R.string.update_title),
+          style = MaterialTheme.typography.titleMedium,
+          color = MaterialTheme.colorScheme.onSurface,
+        )
+      },
+      text = {
+        Text(
+          text = stringResource(R.string.update_message),
+          style = MaterialTheme.typography.bodyMedium,
+          color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+      },
+      confirmButton = {
+        Button(
+          onClick = {
+            try {
+              val intent = Intent(Intent.ACTION_VIEW, Uri.parse(telegramUrl)).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+              }
+              context.startActivity(intent)
+            } catch (_: Exception) {
+            }
+          },
+          colors = ButtonDefaults.buttonColors(
+            containerColor = ElectricCyan,
+            contentColor = MaterialTheme.colorScheme.onPrimary,
+          ),
+          modifier = Modifier.testTag("join_telegram_button"),
+        ) {
+          Text(text = stringResource(R.string.update_join_telegram))
+        }
+      },
+      dismissButton = {
+        TextButton(
+          onClick = viewModel::dismissUpdatePrompt,
+          modifier = Modifier.testTag("dismiss_update_button"),
+        ) {
+          Text(
+            text = stringResource(R.string.update_close),
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+          )
+        }
+      },
+    )
+  }
+
   Scaffold(
     modifier = Modifier.fillMaxSize(),
     containerColor = MaterialTheme.colorScheme.background,
@@ -252,6 +323,7 @@ fun PyRunnerScreen(
           status = state.runnerStatus,
           neonBrush = neonEdgeBrush,
           imeBottomPx = imeBottomPx,
+          onDeleteAccounts = viewModel::deleteAccounts,
           modifier = Modifier
             .weight(1f)
             .fillMaxWidth(),
@@ -528,6 +600,7 @@ private fun CyberTerminalStage(
   status: RunnerStatus,
   neonBrush: Brush,
   imeBottomPx: Int,
+  onDeleteAccounts: () -> Unit,
   modifier: Modifier = Modifier,
 ) {
   val listState = rememberLazyListState()
@@ -555,12 +628,11 @@ private fun CyberTerminalStage(
     shape = RoundedCornerShape(16.dp),
   ) {
     Column(modifier = Modifier.fillMaxSize()) {
-      // Sleek illuminated terminal window top trim
       Row(
         modifier = Modifier
           .fillMaxWidth()
           .background(MaterialTheme.colorScheme.surface.copy(alpha = 0.85f))
-          .padding(horizontal = 12.dp, vertical = 6.dp),
+          .padding(start = 12.dp, end = 4.dp, top = 2.dp, bottom = 2.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.SpaceBetween,
       ) {
@@ -578,11 +650,27 @@ private fun CyberTerminalStage(
             color = MaterialTheme.colorScheme.onSurfaceVariant,
           )
         }
-        Text(
-          text = if (status == RunnerStatus.RUNNING) "ONLINE" else status.name,
-          style = MaterialTheme.typography.labelSmall,
-          color = if (status == RunnerStatus.RUNNING) NeonEmerald else ElectricCyan,
-        )
+
+        Row(verticalAlignment = Alignment.CenterVertically) {
+          Text(
+            text = if (status == RunnerStatus.RUNNING) "ONLINE" else status.name,
+            style = MaterialTheme.typography.labelSmall,
+            color = if (status == RunnerStatus.RUNNING) NeonEmerald else ElectricCyan,
+          )
+          IconButton(
+            onClick = onDeleteAccounts,
+            modifier = Modifier
+              .size(48.dp)
+              .testTag("delete_account_button"),
+          ) {
+            Icon(
+              imageVector = Icons.Default.PersonRemove,
+              contentDescription = stringResource(R.string.cd_delete_account),
+              tint = SignalCrimson,
+              modifier = Modifier.size(18.dp),
+            )
+          }
+        }
       }
 
       Box(

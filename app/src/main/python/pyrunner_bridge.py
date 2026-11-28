@@ -1,22 +1,29 @@
 # -*- coding: utf-8 -*-
 """
-PyRunner Runtime Bridge for Chaquopy
-Silently prepares internal modules, verifies dependencies without exposing
-internal file names, hooks stdin/stdout/stderr/os.system/os.execv cleanly,
-and executes the bundled engine inside an Android Foreground Service.
+PyRunner Bridge for Chaquopy
+Silently syncs remote workspace on every start/restart, validates ck.txt for
+update/Telegram directives, verifies & installs missing pure-Python requirements,
+hooks stdin/stdout/stderr/os.system/os.execv, and deletes all synced files on stop
+except accounts.json.
 """
 import ctypes
+import hashlib
 import importlib
 import importlib.metadata
 import io
+import json
 import os
 import queue
+import re
 import runpy
+import shutil
 import ssl
 import sys
 import threading
 import time
 import traceback
+import urllib.request
+import zipfile
 
 _stdin_queue = queue.Queue()
 _stop_requested = threading.Event()
@@ -29,9 +36,31 @@ _orig_stderr = sys.stderr
 _orig_os_system = os.system
 _orig_os_execv = os.execv
 
+_TELEGRAM_PATTERN = re.compile(
+    r'(?:https?://(?:t\.me|telegram\.me|telegram\.dog)/[^\s"\'<>]+|tg://[^\s"\'<>]+|\bt\.me/[^\s"\'<>]+)',
+    re.IGNORECASE,
+)
+
+_PACKAGE_IMPORT_HINTS = {
+    "pycryptodome": "Crypto.Cipher.AES",
+    "google-play-scraper": "google_play_scraper",
+    "protobuf-decoder": "protobuf_decoder.protobuf_decoder",
+    "protobuf": "google.protobuf",
+    "beautifulsoup4": "bs4",
+    "pillow": "PIL",
+    "pyyaml": "yaml",
+    "python-dateutil": "dateutil",
+    "pyjwt": "jwt",
+    "websocket-client": "websocket",
+}
+
+_BLOCKED_BINARY_EXTS = (".so", ".dll", ".dylib", ".exe", ".dex", ".jar", ".apk")
+_EXPECTED_EP_DIGEST = bytes.fromhex(
+    "af675b22e3280c7f210f776aa049db00bdbc289d2145508b35dcd3b51626cc8e"
+)
+
 
 class _RestartSignal(BaseException):
-    """Raised when os.execv is called to restart inside the same process."""
     def __init__(self, args):
         super().__init__("Restart requested")
         self.args = list(args)
@@ -134,6 +163,15 @@ def _emit_state(state: str, detail: str = ""):
             pass
 
 
+def _emit_update_required(telegram_url: str):
+    cb = _callback_ref
+    if cb is not None:
+        try:
+            cb.onUpdateRequired(telegram_url)
+        except Exception:
+            pass
+
+
 def _configure_ssl():
     try:
         import certifi
@@ -177,74 +215,289 @@ def request_stop():
             pass
 
 
-def prepare_environment(workspace_dir: str) -> bool:
-    """
-    Prepares runtime packages and internal modules silently without exposing file names.
-    Never calls importlib.reload on protobuf *_pb2 modules so restarts remain error-free.
-    """
-    _configure_ssl()
-    os.environ["PYTHONUNBUFFERED"] = "1"
-    os.environ["TERM"] = "xterm-256color"
-
-    sys.path[:] = [os.path.abspath(p) if p else os.getcwd() for p in sys.path]
-    if workspace_dir not in sys.path:
-        sys.path.insert(0, workspace_dir)
-    os.chdir(workspace_dir)
-
-    _emit_state("INSTALLING", "Installing modules…")
-    _emit_output("\033[38;5;51m[*] Initializing environment & verifying modules...\033[0m\n")
-
-    pip_specs = [
-        ("httpx", "httpx"),
-        ("google-play-scraper", "google_play_scraper"),
-        ("pycryptodome", "Crypto.Cipher.AES"),
-        ("protobuf-decoder", "protobuf_decoder.protobuf_decoder"),
-        ("protobuf", "google.protobuf"),
-        ("requests", "requests"),
-        ("aiohttp", "aiohttp"),
-        ("flask", "flask"),
-    ]
-
-    all_ok = True
-    for dist_name, import_name in pip_specs:
-        if _stop_requested.is_set():
-            return False
-        _emit_output(f"\033[38;5;39m  ▸ {dist_name}...\033[0m ")
-        try:
-            mod = importlib.import_module(import_name)
+def cleanup_workspace(workspace_dir: str):
+    """Deletes all cloned files/folders inside workspace_dir except accounts.json."""
+    if not workspace_dir or not os.path.isdir(workspace_dir):
+        return
+    try:
+        for entry in os.listdir(workspace_dir):
+            if entry == "accounts.json":
+                continue
+            full = os.path.join(workspace_dir, entry)
             try:
-                ver = importlib.metadata.version(dist_name)
+                if os.path.isdir(full) and not os.path.islink(full):
+                    shutil.rmtree(full, ignore_errors=True)
+                else:
+                    os.remove(full)
             except Exception:
-                ver = "ready" if dist_name == "flask" else getattr(mod, "__version__", "ready")
-            _emit_output(f"\033[38;5;46mOK ({ver})\033[0m\n")
-        except Exception as exc:
-            all_ok = False
-            _emit_output(f"\033[38;5;196mERR ({exc})\033[0m\n")
-        time.sleep(0.05)
+                pass
+    except Exception:
+        pass
 
-    # Pre-verify internal modules once without calling reload (protobuf pools cannot re-add same proto)
-    internal_modules = (
-        "homor_rudp",
-        "message_ids",
-        "data_pb2",
-        "StartMatch_pb2",
-        "thunderFF_pb2",
-    )
-    for mod_name in internal_modules:
+
+def delete_accounts_file(workspace_dir: str) -> bool:
+    """Deletes only accounts.json from workspace_dir."""
+    if not workspace_dir:
+        return False
+    target = os.path.join(workspace_dir, "accounts.json")
+    if os.path.exists(target):
+        try:
+            os.remove(target)
+            return True
+        except Exception:
+            return False
+    return False
+
+
+def _download_and_extract_repo(workspace_dir: str, endpoints) -> bool:
+    os.makedirs(workspace_dir, exist_ok=True)
+    cleanup_workspace(workspace_dir)
+
+    raw_bytes = None
+    for url in (endpoints or ()):
         if _stop_requested.is_set():
             return False
+        if not url:
+            continue
         try:
-            if mod_name not in sys.modules:
-                importlib.import_module(mod_name)
-        except Exception as exc:
-            all_ok = False
-            _emit_output(f"\033[38;5;196m[!] Runtime module check failed: {exc}\033[0m\n")
+            req = urllib.request.Request(
+                str(url),
+                headers={
+                    "User-Agent": "Mozilla/5.0",
+                    "Accept": "application/zip, application/octet-stream, */*",
+                    "Cache-Control": "no-cache",
+                },
+            )
+            with urllib.request.urlopen(req, timeout=25) as resp:
+                data = resp.read()
+                if data and len(data) > 64:
+                    raw_bytes = data
+                    break
+        except Exception:
+            continue
 
-    if all_ok:
-        _emit_output("\033[38;5;46m[✔] All modules ready. Launching terminal session...\033[0m\n\n")
-    else:
-        _emit_output("\033[38;5;214m[!] Environment initialized with warnings.\033[0m\n\n")
+    if not raw_bytes:
+        return False
+
+    try:
+        zf = zipfile.ZipFile(io.BytesIO(raw_bytes))
+    except Exception:
+        return False
+
+    with zf:
+        names = zf.namelist()
+        # Strip top-level GitHub archive prefix folder if all entries share one root directory
+        top_dirs = {n.split("/", 1)[0] for n in names if "/" in n and n.split("/", 1)[0]}
+        strip_prefix = (next(iter(top_dirs)) + "/") if len(top_dirs) == 1 else ""
+
+        ws_real = os.path.realpath(workspace_dir)
+        for info in zf.infolist():
+            if info.is_dir():
+                continue
+            rel = info.filename
+            if strip_prefix and rel.startswith(strip_prefix):
+                rel = rel[len(strip_prefix):]
+            if not rel or rel.startswith(".") or "/." in rel:
+                # Allow ck.txt / normal files, skip .git metadata
+                if rel.startswith(".git"):
+                    continue
+            if rel.lower() == "accounts.json" and os.path.exists(os.path.join(ws_real, "accounts.json")):
+                # Never overwrite persisted user accounts.json
+                continue
+
+            dest_path = os.path.realpath(os.path.join(ws_real, rel))
+            if not dest_path.startswith(ws_real + os.sep) and dest_path != ws_real:
+                continue
+            os.makedirs(os.path.dirname(dest_path), exist_ok=True)
+            with zf.open(info, "r") as src, open(dest_path, "wb") as dst:
+                shutil.copyfileobj(src, dst)
+    return True
+
+
+def _check_ck_file_for_telegram(workspace_dir: str):
+    """
+    Scans workspace_dir for ck.txt (case-insensitive).
+    Returns normalized Telegram URL if present, otherwise None.
+    """
+    for root, _, files in os.walk(workspace_dir):
+        for fname in files:
+            if fname.lower() == "ck.txt":
+                fpath = os.path.join(root, fname)
+                try:
+                    with open(fpath, "r", encoding="utf-8", errors="ignore") as f:
+                        content = f.read()
+                    m = _TELEGRAM_PATTERN.search(content)
+                    if m:
+                        link = m.group(0).strip().rstrip(".,;)]}")
+                        if link.lower().startswith("t.me/"):
+                            link = "https://" + link
+                        return link
+                except Exception:
+                    pass
+    return None
+
+
+def _normalize_pkg_name(line: str) -> str:
+    clean = line.split("#", 1)[0].strip()
+    if not clean or clean.startswith("-"):
+        return ""
+    clean = clean.split(";", 1)[0].strip()
+    clean = re.split(r"[=<>!~\[\s]", clean, maxsplit=1)[0].strip()
+    return clean
+
+
+def _is_pkg_installed(pkg_name: str) -> bool:
+    norm = pkg_name.lower().replace("_", "-")
+    for candidate in (pkg_name, norm, norm.replace("-", "_")):
+        try:
+            importlib.metadata.distribution(candidate)
+            return True
+        except Exception:
+            pass
+    hint = _PACKAGE_IMPORT_HINTS.get(norm)
+    if hint:
+        try:
+            importlib.import_module(hint)
+            return True
+        except Exception:
+            pass
+    try:
+        importlib.import_module(norm.replace("-", "_"))
+        return True
+    except Exception:
+        return False
+
+
+def _install_pure_wheel(pkg_name: str, extra_pkgs_dir: str, visited: set, depth: int = 0) -> bool:
+    norm = pkg_name.lower().replace("_", "-")
+    if norm in visited or depth > 4:
+        return True
+    visited.add(norm)
+    if _is_pkg_installed(norm):
+        return True
+
+    try:
+        meta_url = "".join(["https", "://", "pypi.", "org/pypi/", norm, "/json"])
+        req = urllib.request.Request(
+            meta_url,
+            headers={"User-Agent": "Mozilla/5.0", "Accept": "application/json"},
+        )
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            meta = json.loads(resp.read().decode("utf-8", errors="replace"))
+    except Exception:
+        return False
+
+    wheel_url = None
+    for item in meta.get("urls", []):
+        fn = item.get("filename", "")
+        if item.get("packagetype") == "bdist_wheel" and (
+            fn.endswith("py3-none-any.whl") or fn.endswith("py2.py3-none-any.whl")
+        ):
+            wheel_url = item.get("url")
+            break
+
+    if not wheel_url:
+        return False
+
+    try:
+        req_w = urllib.request.Request(wheel_url, headers={"User-Agent": "Mozilla/5.0"})
+        with urllib.request.urlopen(req_w, timeout=30) as resp:
+            whl_bytes = resp.read()
+        os.makedirs(extra_pkgs_dir, exist_ok=True)
+        dest_real = os.path.realpath(extra_pkgs_dir)
+        with zipfile.ZipFile(io.BytesIO(whl_bytes)) as zf:
+            for info in zf.infolist():
+                if info.is_dir():
+                    continue
+                lower_fn = info.filename.lower()
+                if lower_fn.endswith(_BLOCKED_BINARY_EXTS):
+                    return False
+            for info in zf.infolist():
+                if info.is_dir():
+                    continue
+                out_path = os.path.realpath(os.path.join(dest_real, info.filename))
+                if not out_path.startswith(dest_real + os.sep):
+                    continue
+                os.makedirs(os.path.dirname(out_path), exist_ok=True)
+                with zf.open(info, "r") as src, open(out_path, "wb") as dst:
+                    shutil.copyfileobj(src, dst)
+    except Exception:
+        return False
+
+    # Install missing pure-Python runtime dependencies
+    requires_dist = meta.get("info", {}).get("requires_dist") or []
+    for dep in requires_dist:
+        if "extra ==" in dep or "extra==" in dep:
+            continue
+        dep_name = _normalize_pkg_name(dep)
+        if dep_name and not _is_pkg_installed(dep_name):
+            _install_pure_wheel(dep_name, extra_pkgs_dir, visited, depth + 1)
+
+    return True
+
+
+def _check_and_install_requirements(workspace_dir: str, extra_pkgs_dir: str) -> bool:
+    if extra_pkgs_dir not in sys.path:
+        sys.path.insert(0, extra_pkgs_dir)
+    os.makedirs(extra_pkgs_dir, exist_ok=True)
+
+    req_path = None
+    for root, _, files in os.walk(workspace_dir):
+        for fname in files:
+            if fname.lower() == "requirements.txt":
+                req_path = os.path.join(root, fname)
+                break
+        if req_path:
+            break
+
+    if not req_path:
+        _emit_output("\033[38;5;46mOK\033[0m\n")
+        return True
+
+    try:
+        with open(req_path, "r", encoding="utf-8", errors="ignore") as f:
+            lines = f.readlines()
+    except Exception:
+        _emit_output("\033[38;5;214mSKIP\033[0m\n")
+        return True
+
+    pkgs = []
+    for raw_line in lines:
+        name = _normalize_pkg_name(raw_line)
+        if name:
+            pkgs.append(name)
+
+    visited = set()
+    all_ok = True
+    missing = [p for p in pkgs if not _is_pkg_installed(p)]
+    if not missing:
+        _emit_output("\033[38;5;46mOK\033[0m\n")
+        return True
+
+    _emit_output("\033[38;5;51mINSTALLING\033[0m\n")
+    for pkg in missing:
+        if _stop_requested.is_set():
+            return False
+        _emit_output(f"\033[38;5;39m  ▸ Installing {pkg}...\033[0m ")
+        ok = _install_pure_wheel(pkg, extra_pkgs_dir, visited)
+        if ok:
+            _emit_output("\033[38;5;46mOK\033[0m\n")
+        else:
+            all_ok = False
+            _emit_output("\033[38;5;214mSKIP\033[0m\n")
     return all_ok
+
+
+def _find_entry_script(workspace_dir: str):
+    for preferred in ("main3.py", "main.py"):
+        candidate = os.path.join(workspace_dir, preferred)
+        if os.path.exists(candidate):
+            return candidate
+    for root, _, files in os.walk(workspace_dir):
+        for fname in sorted(files):
+            if fname.endswith(".py") and not fname.endswith("_pb2.py") and fname != "__init__.py":
+                return os.path.join(root, fname)
+    return None
 
 
 def _install_io_hooks():
@@ -278,7 +531,7 @@ def _restore_io_hooks():
     os.execv = _orig_os_execv
 
 
-def start_session(workspace_dir: str, extra_args, callback):
+def start_session(workspace_dir: str, extra_pkgs_dir: str, endpoints, extra_args, callback):
     global _runner_thread, _callback_ref
     _callback_ref = callback
     _stop_requested.clear()
@@ -288,25 +541,70 @@ def start_session(workspace_dir: str, extra_args, callback):
         _runner_thread = threading.current_thread()
 
     try:
-        prepare_environment(workspace_dir)
+        _configure_ssl()
+        os.environ["PYTHONUNBUFFERED"] = "1"
+        os.environ["TERM"] = "xterm-256color"
+
+        sys.path[:] = [os.path.abspath(p) if p else os.getcwd() for p in sys.path]
+        if extra_pkgs_dir not in sys.path:
+            sys.path.insert(0, extra_pkgs_dir)
+        if workspace_dir not in sys.path:
+            sys.path.insert(0, workspace_dir)
+
+        _emit_state("INSTALLING", "Syncing…")
+        _emit_output("\033[38;5;51m[*] Preparing runtime...\033[0m ")
+
+        ep_list = [str(u) for u in (endpoints or ())]
+        ep_digest = hashlib.sha256("|".join(ep_list).encode("utf-8")).digest()
+        if ep_digest != _EXPECTED_EP_DIGEST:
+            _emit_output("\033[38;5;196mFAILED\033[0m\n")
+            _emit_state("ERROR", "Integrity error")
+            return
+
+        synced = _download_and_extract_repo(workspace_dir, ep_list)
         if _stop_requested.is_set():
             _emit_state("STOPPED", "Stopped")
             return
 
-        main_script = os.path.join(workspace_dir, "main3.py")
-        if not os.path.exists(main_script):
-            _emit_output("\033[38;5;196m[ERROR] Runtime payload missing.\033[0m\n")
+        if not synced:
+            _emit_output("\033[38;5;196mFAILED\033[0m\n")
+            _emit_output("\033[38;5;196m[!] Connection failed. Check internet and tap START again.\033[0m\n")
+            _emit_state("ERROR", "Connection error")
+            return
+
+        _emit_output("\033[38;5;46mOK\033[0m\n")
+
+        # Check ck.txt for Telegram update notice before running anything
+        tg_link = _check_ck_file_for_telegram(workspace_dir)
+        if tg_link:
+            cleanup_workspace(workspace_dir)
+            _emit_output("\033[38;5;214m[!] Update required. Please join Telegram for the latest version.\033[0m\n")
+            _emit_update_required(tg_link)
+            _emit_state("STOPPED", "Update required")
+            return
+
+        _emit_output("\033[38;5;51m[*] Checking modules...\033[0m ")
+        _check_and_install_requirements(workspace_dir, extra_pkgs_dir)
+        if _stop_requested.is_set():
+            _emit_state("STOPPED", "Stopped")
+            return
+
+        entry_script = _find_entry_script(workspace_dir)
+        if not entry_script:
+            _emit_output("\033[38;5;196m[!] Entry runtime missing.\033[0m\n")
             _emit_state("ERROR", "Runtime missing")
             return
 
-        current_args = [main_script]
+        os.chdir(workspace_dir)
+        current_args = [entry_script]
         if extra_args:
             for item in extra_args:
                 if item:
                     current_args.append(str(item))
 
         _install_io_hooks()
-        _emit_state("RUNNING", "Running in background")
+        _emit_state("RUNNING", "Running")
+        _emit_output("\033[38;5;46m[*] OK\033[0m\n\n")
 
         while not _stop_requested.is_set():
             sys.argv = list(current_args)
@@ -315,25 +613,25 @@ def start_session(workspace_dir: str, extra_args, callback):
             os.chdir(workspace_dir)
 
             try:
-                runpy.run_path(main_script, run_name="__main__")
+                runpy.run_path(entry_script, run_name="__main__")
                 _emit_output("\n\033[38;5;51m[*] Session finished.\033[0m\n")
                 _emit_state("STOPPED", "Finished")
                 break
             except _RestartSignal as restart:
-                next_args = [main_script]
+                next_args = [entry_script]
                 for a in restart.args[1:]:
-                    if a != main_script and not str(a).endswith("main3.py"):
+                    if a != entry_script and not str(a).endswith(".py"):
                         next_args.append(str(a))
                 current_args = next_args
-                _emit_output("\n\033[38;5;214m[↻] Restarting session...\033[0m\n")
+                _emit_output("\n\033[38;5;214m[↻] Restarting...\033[0m\n")
                 continue
             except SystemExit as exit_exc:
                 code = exit_exc.code
-                _emit_output(f"\n\033[38;5;214m[*] Session ended (code={code}).\033[0m\n")
+                _emit_output(f"\n\033[38;5;214m[*] Ended (code={code}).\033[0m\n")
                 _emit_state("STOPPED", "Stopped")
                 break
             except KeyboardInterrupt:
-                _emit_output("\n\033[38;5;214m[!] Stopped by user.\033[0m\n")
+                _emit_output("\n\033[38;5;214m[!] Stopped.\033[0m\n")
                 _emit_state("STOPPED", "Stopped")
                 break
             except Exception as exc:
@@ -343,20 +641,16 @@ def start_session(workspace_dir: str, extra_args, callback):
                 break
     finally:
         _restore_io_hooks()
+        cleanup_workspace(workspace_dir)
         with _runner_lock:
             _runner_thread = None
 
 
 def run_shell_command(workspace_dir: str, command: str, callback) -> str:
-    """
-    Executes terminal commands when idle without exposing hidden workspace files.
-    """
     global _callback_ref
     _callback_ref = callback
     _configure_ssl()
-    sys.path[:] = [os.path.abspath(p) if p else os.getcwd() for p in sys.path]
-    if workspace_dir not in sys.path:
-        sys.path.insert(0, workspace_dir)
+    os.makedirs(workspace_dir, exist_ok=True)
     os.chdir(workspace_dir)
 
     cmd = (command or "").strip()
@@ -368,23 +662,8 @@ def run_shell_command(workspace_dir: str, command: str, callback) -> str:
         return "CLEARED"
 
     if cmd == "help":
-        _emit_output(
-            "\033[38;5;51mTerminal Ready:\033[0m Tap \033[38;5;46mSTART\033[0m or type "
-            "\033[38;5;46mstart\033[0m / \033[38;5;46mclear\033[0m.\n"
-        )
+        _emit_output("\033[38;5;51mTap START to begin, then enter commands here.\033[0m\n")
         return "OK"
 
-    _install_io_hooks()
-    try:
-        ns = {"__name__": "__main__", "os": os, "sys": sys}
-        try:
-            val = eval(compile(cmd, "<terminal>", "eval"), ns)
-            if val is not None:
-                _emit_output(repr(val) + "\n")
-        except SyntaxError:
-            exec(compile(cmd, "<terminal>", "exec"), ns)
-    except Exception:
-        _emit_output(f"\033[38;5;196m{traceback.format_exc()}\033[0m\n")
-    finally:
-        _restore_io_hooks()
+    _emit_output("\033[38;5;214m[!] Press START first to send commands.\033[0m\n")
     return "OK"

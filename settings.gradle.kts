@@ -22,6 +22,6 @@ dependencyResolutionManagement {
   }
 }
 
-rootProject.name = "PyRunner"
+rootProject.name = "ARIYAN GLORY PRO"
 
 include(":app")

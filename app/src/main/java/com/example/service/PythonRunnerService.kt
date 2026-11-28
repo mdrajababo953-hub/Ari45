@@ -14,6 +14,7 @@ import android.os.PowerManager
 import androidx.core.app.NotificationCompat
 import com.example.MainActivity
 import com.example.R
+import com.example.python.IntegrityGuard
 import com.example.python.PythonRuntimeManager
 
 class PythonRunnerService : Service() {
@@ -37,6 +38,10 @@ class PythonRunnerService : Service() {
 
   override fun onCreate() {
     super.onCreate()
+    if (!IntegrityGuard.verifyOrExit(applicationContext)) {
+      stopSelf()
+      return
+    }
     createNotificationChannel()
     overlayController = FloatingOverlayController(applicationContext)
   }
@@ -44,12 +49,16 @@ class PythonRunnerService : Service() {
   override fun onBind(intent: Intent?): IBinder? = null
 
   override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+    if (!IntegrityGuard.verifyOrExit(applicationContext)) {
+      shutdownService()
+      return START_NOT_STICKY
+    }
     val action = intent?.action ?: ACTION_START
     val extraArgs = intent?.getStringArrayListExtra(EXTRA_ARGS)?.toList() ?: emptyList()
 
     when (action) {
       ACTION_SHOW_OVERLAY -> {
-        startForegroundWithNotification("PyRunner · Floating", "Floating terminal active")
+        startForegroundWithNotification("ARIYAN GLORY PRO · Floating", "Floating terminal active")
         PythonRuntimeManager.setBackgroundServiceActive(true)
         overlayController?.show()
         return START_STICKY
@@ -64,7 +73,10 @@ class PythonRunnerService : Service() {
       ACTION_STOP_SCRIPT_ONLY -> {
         pendingRestartArgs = null
         PythonRuntimeManager.requestStopFromBridgeOnly()
-        updateNotification("PyRunner · Stopped", "Floating terminal ready")
+        if (!PythonRuntimeManager.isSessionActive()) {
+          PythonRuntimeManager.cleanupWorkspaceExceptAccounts(applicationContext)
+        }
+        updateNotification("ARIYAN GLORY PRO · Stopped", "Floating terminal ready")
         return START_STICKY
       }
       ACTION_STOP -> {
@@ -72,12 +84,13 @@ class PythonRunnerService : Service() {
         overlayController?.hide()
         PythonRuntimeManager.requestStopFromBridgeOnly()
         if (!PythonRuntimeManager.isSessionActive()) {
+          PythonRuntimeManager.cleanupWorkspaceExceptAccounts(applicationContext)
           shutdownService()
         }
         return START_NOT_STICKY
       }
       ACTION_RESTART -> {
-        startForegroundWithNotification("PyRunner · Restarting", "Preparing session…")
+        startForegroundWithNotification("ARIYAN GLORY PRO · Restarting", "Preparing session…")
         if (PythonRuntimeManager.isSessionActive()) {
           pendingRestartArgs = extraArgs
           PythonRuntimeManager.requestStopFromBridgeOnly()
@@ -87,7 +100,7 @@ class PythonRunnerService : Service() {
         return START_STICKY
       }
       else -> {
-        startForegroundWithNotification("PyRunner · Starting", "Installing modules…")
+        startForegroundWithNotification("ARIYAN GLORY PRO · Starting", "Connecting…")
         if (!PythonRuntimeManager.isSessionActive()) {
           launchWorker(extraArgs)
         }
@@ -109,23 +122,25 @@ class PythonRunnerService : Service() {
           },
         )
       } finally {
+        PythonRuntimeManager.cleanupWorkspaceExceptAccounts(applicationContext)
         val restartArgs = pendingRestartArgs
         pendingRestartArgs = null
         if (restartArgs != null) {
           launchWorker(restartArgs)
         } else if (overlayController?.isOverlayShowing() == true) {
           releaseWakeLock()
-          updateNotification("PyRunner · Idle", "Floating terminal active")
+          updateNotification("ARIYAN GLORY PRO · Idle", "Floating terminal active")
         } else {
           shutdownService()
         }
       }
-    }, "PyRunner-Main3")
+    }, "PyRunner-Engine")
     t.start()
   }
 
   private fun shutdownService() {
     overlayController?.hide()
+    PythonRuntimeManager.cleanupWorkspaceExceptAccounts(applicationContext)
     PythonRuntimeManager.setBackgroundServiceActive(false)
     releaseWakeLock()
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
@@ -235,6 +250,7 @@ class PythonRunnerService : Service() {
   override fun onDestroy() {
     overlayController?.hide()
     PythonRuntimeManager.requestStopFromBridgeOnly()
+    PythonRuntimeManager.cleanupWorkspaceExceptAccounts(applicationContext)
     PythonRuntimeManager.setBackgroundServiceActive(false)
     releaseWakeLock()
     super.onDestroy()

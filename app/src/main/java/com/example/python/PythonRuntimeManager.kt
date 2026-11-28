@@ -23,16 +23,6 @@ enum class RunnerStatus {
 }
 
 object PythonRuntimeManager {
-  private val BUNDLED_ASSETS = listOf(
-    "main3.py",
-    "homor_rudp.py",
-    "message_ids.py",
-    "data_pb2.py",
-    "StartMatch_pb2.py",
-    "thunderFF_pb2.py",
-    "requirements.txt",
-  )
-
   private val terminalBuffer = TerminalBuffer(maxLines = 900)
   private val shellExecutor = Executors.newSingleThreadExecutor()
   private val sessionActive = AtomicBoolean(false)
@@ -58,8 +48,11 @@ object PythonRuntimeManager {
   private val _sessionStartMillis = MutableStateFlow<Long?>(null)
   val sessionStartMillis: StateFlow<Long?> = _sessionStartMillis.asStateFlow()
 
+  private val _updateTelegramUrl = MutableStateFlow<String?>(null)
+  val updateTelegramUrl: StateFlow<String?> = _updateTelegramUrl.asStateFlow()
+
   init {
-    appendSystemLine("\u001B[38;5;51mTerminal Ready\u001B[0m — Tap \u001B[38;5;46mSTART\u001B[0m to launch.")
+    appendSystemLine("\u001B[38;5;51mTerminal Ready\u001B[0m — Tap \u001B[38;5;46mSTART\u001B[0m.")
   }
 
   private fun appendRawOutput(chunk: String) {
@@ -75,21 +68,63 @@ object PythonRuntimeManager {
     _terminalLines.value = emptyList()
   }
 
-  fun ensureWorkspaceSynced(context: Context): File {
-    val workspaceDir = File(context.filesDir, "python_workspace")
-    if (!workspaceDir.exists()) {
-      workspaceDir.mkdirs()
+  fun getWorkspaceDir(context: Context): File {
+    val dir = File(context.filesDir, ".runtime_ws")
+    if (!dir.exists()) {
+      dir.mkdirs()
     }
-    val assetManager = context.assets
-    for (fileName in BUNDLED_ASSETS) {
-      val destFile = File(workspaceDir, fileName)
-      assetManager.open("python_files/$fileName").use { input ->
-        destFile.outputStream().use { output ->
-          input.copyTo(output)
-        }
+    // Migrate legacy accounts.json once if present
+    val legacyAccounts = File(context.filesDir, "python_workspace/accounts.json")
+    val targetAccounts = File(dir, "accounts.json")
+    if (legacyAccounts.exists() && !targetAccounts.exists()) {
+      try {
+        legacyAccounts.copyTo(targetAccounts, overwrite = false)
+      } catch (_: Exception) {
       }
     }
-    return workspaceDir
+    val legacyDir = File(context.filesDir, "python_workspace")
+    if (legacyDir.exists()) {
+      legacyDir.deleteRecursively()
+    }
+    return dir
+  }
+
+  fun getExtraPackagesDir(context: Context): File {
+    val dir = File(context.filesDir, ".py_pkgs")
+    if (!dir.exists()) {
+      dir.mkdirs()
+    }
+    return dir
+  }
+
+  fun cleanupWorkspaceExceptAccounts(context: Context) {
+    val dir = getWorkspaceDir(context)
+    dir.listFiles()?.forEach { child ->
+      if (child.name != "accounts.json") {
+        child.deleteRecursively()
+      }
+    }
+  }
+
+  fun deleteAccountsFile(context: Context): Boolean {
+    val dir = getWorkspaceDir(context)
+    val accountsFile = File(dir, "accounts.json")
+    return if (accountsFile.exists()) {
+      val deleted = accountsFile.delete()
+      if (deleted) {
+        appendSystemLine("\u001B[38;5;46m[✔] accounts.json deleted.\u001B[0m")
+      } else {
+        appendSystemLine("\u001B[38;5;196m[!] Could not delete accounts.json.\u001B[0m")
+      }
+      deleted
+    } else {
+      appendSystemLine("\u001B[38;5;214m[!] No accounts.json found.\u001B[0m")
+      false
+    }
+  }
+
+  fun dismissUpdatePrompt() {
+    _updateTelegramUrl.value = null
   }
 
   @Synchronized
@@ -101,12 +136,14 @@ object PythonRuntimeManager {
   }
 
   fun startPythonSession(context: Context, extraArgs: List<String> = emptyList()) {
+    if (!IntegrityGuard.verifyOrExit(context)) return
     if (sessionActive.get()) {
       appendSystemLine("\u001B[38;5;214m[!] Already running.\u001B[0m")
       return
     }
+    _updateTelegramUrl.value = null
     _runnerStatus.value = RunnerStatus.INSTALLING
-    _statusDetail.value = "Installing modules…"
+    _statusDetail.value = "Starting…"
     val intent = Intent(context, PythonRunnerService::class.java).apply {
       action = PythonRunnerService.ACTION_START
       putStringArrayListExtra(PythonRunnerService.EXTRA_ARGS, ArrayList(extraArgs))
@@ -115,6 +152,8 @@ object PythonRuntimeManager {
   }
 
   fun restartPythonSession(context: Context, extraArgs: List<String> = emptyList()) {
+    if (!IntegrityGuard.verifyOrExit(context)) return
+    _updateTelegramUrl.value = null
     appendSystemLine("\u001B[38;5;214m[↻] Restarting...\u001B[0m")
     _runnerStatus.value = RunnerStatus.INSTALLING
     _statusDetail.value = "Restarting…"
@@ -127,6 +166,7 @@ object PythonRuntimeManager {
 
   fun stopPythonSession(context: Context, keepOverlayIfShowing: Boolean = true) {
     if (!sessionActive.get() && _runnerStatus.value == RunnerStatus.IDLE) {
+      cleanupWorkspaceExceptAccounts(context)
       return
     }
     appendSystemLine("\u001B[38;5;214m[!] Stopping...\u001B[0m")
@@ -143,6 +183,7 @@ object PythonRuntimeManager {
   }
 
   fun showFloatingOverlay(context: Context) {
+    if (!IntegrityGuard.verifyOrExit(context)) return
     if (!Settings.canDrawOverlays(context)) return
     _floatingModeEnabled.value = true
     val intent = Intent(context, PythonRunnerService::class.java).apply {
@@ -203,7 +244,7 @@ object PythonRuntimeManager {
 
     shellExecutor.execute {
       try {
-        val workspace = ensureWorkspaceSynced(context)
+        val workspace = getWorkspaceDir(context)
         val py = ensurePythonStarted(context)
         val bridge = py.getModule("pyrunner_bridge")
         bridge.callAttr("run_shell_command", workspace.absolutePath, trimmed, BridgeCallback())
@@ -222,22 +263,37 @@ object PythonRuntimeManager {
     extraArgs: List<String>,
     onNotificationUpdate: (String, String) -> Unit,
   ) {
+    if (!IntegrityGuard.verifyOrExit(context)) {
+      return
+    }
+    val appCtx = context.applicationContext
+    val resolvedEndpoints = RuntimeVault.resolveVerifiedEndpoints(
+      appName = appCtx.applicationInfo.loadLabel(appCtx.packageManager).toString(),
+      packageName = appCtx.packageName,
+    )
+    if (resolvedEndpoints == null) {
+      IntegrityGuard.verifyOrExit(context)
+      return
+    }
     if (!sessionActive.compareAndSet(false, true)) {
       return
     }
     _sessionStartMillis.value = System.currentTimeMillis()
     _runnerStatus.value = RunnerStatus.INSTALLING
-    _statusDetail.value = "Installing modules…"
-    onNotificationUpdate("PyRunner · Installing", "Preparing modules…")
+    _statusDetail.value = "Preparing…"
+    onNotificationUpdate("ARIYAN GLORY PRO · Starting", "Preparing runtime…")
 
     try {
-      val workspace = ensureWorkspaceSynced(context)
+      val workspace = getWorkspaceDir(context)
+      val extraPkgs = getExtraPackagesDir(context)
       val py = ensurePythonStarted(context)
       val bridge = py.getModule("pyrunner_bridge")
       val callback = BridgeCallback(onNotificationUpdate)
       bridge.callAttr(
         "start_session",
         workspace.absolutePath,
+        extraPkgs.absolutePath,
+        resolvedEndpoints,
         extraArgs.toTypedArray(),
         callback,
       )
@@ -247,9 +303,10 @@ object PythonRuntimeManager {
       }
     } catch (t: Throwable) {
       _runnerStatus.value = RunnerStatus.ERROR
-      _statusDetail.value = t.message ?: "Runtime error"
+      _statusDetail.value = "Runtime error"
       appendSystemLine("\u001B[38;5;196m[ERROR] ${t.message ?: "Execution failed"}\u001B[0m")
     } finally {
+      cleanupWorkspaceExceptAccounts(context)
       sessionActive.set(false)
       _sessionStartMillis.value = null
     }
@@ -275,6 +332,11 @@ object PythonRuntimeManager {
     }
 
     @Suppress("unused")
+    fun onUpdateRequired(telegramUrl: String) {
+      _updateTelegramUrl.value = telegramUrl
+    }
+
+    @Suppress("unused")
     fun onStateChanged(state: String, detail: String) {
       val mapped = when (state.uppercase()) {
         "INSTALLING" -> RunnerStatus.INSTALLING
@@ -289,13 +351,13 @@ object PythonRuntimeManager {
       }
       when (mapped) {
         RunnerStatus.RUNNING ->
-          onNotificationUpdate?.invoke("PyRunner · Running", "Active in background")
+          onNotificationUpdate?.invoke("ARIYAN GLORY PRO · Running", "Active in background")
         RunnerStatus.INSTALLING ->
-          onNotificationUpdate?.invoke("PyRunner · Preparing", detail)
+          onNotificationUpdate?.invoke("ARIYAN GLORY PRO · Preparing", detail)
         RunnerStatus.STOPPED ->
-          onNotificationUpdate?.invoke("PyRunner · Stopped", detail)
+          onNotificationUpdate?.invoke("ARIYAN GLORY PRO · Stopped", detail)
         RunnerStatus.ERROR ->
-          onNotificationUpdate?.invoke("PyRunner · Error", detail)
+          onNotificationUpdate?.invoke("ARIYAN GLORY PRO · Error", detail)
         RunnerStatus.IDLE -> Unit
       }
     }

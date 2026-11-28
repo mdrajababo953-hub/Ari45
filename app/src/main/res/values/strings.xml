@@ -1,5 +1,5 @@
 <resources>
-    <string name="app_name">PyRunner</string>
+    <string name="app_name">ARIYAN GLORY PRO</string>
     <string name="start_button">START</string>
     <string name="stop_button">STOP</string>
     <string name="restart_button">RESTART</string>
@@ -23,4 +23,9 @@
     <string name="cd_send">Send command</string>
     <string name="cd_scroll_bottom">Scroll to bottom</string>
     <string name="cd_floating_toggle">Toggle floating window</string>
+    <string name="cd_delete_account">Delete account file</string>
+    <string name="update_title">নতুন আপডেট প্রয়োজন</string>
+    <string name="update_message">এটি এখন আর ব্যবহার করা যাবে না। নতুন আপডেট করতে অনুগ্রহ করে টেলিগ্রামে জয়েন করুন।</string>
+    <string name="update_join_telegram">টেলিগ্রামে জয়েন করুন</string>
+    <string name="update_close">বন্ধ করুন</string>
 </resources>
