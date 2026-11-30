@@ -32,4 +32,13 @@
     <string name="update_close">বন্ধ করুন</string>
     <string name="cd_copy_link">Copy update link</string>
     <string name="update_link_copied">লিংক কপি হয়েছে</string>
+    <string name="cd_add_accounts">Add accounts</string>
+    <string name="accounts_dialog_badge">ACCOUNT VAULT</string>
+    <string name="accounts_dialog_title">৪টি একাউন্ট সেভ করুন</string>
+    <string name="accounts_dialog_subtitle">প্রতিটি একাউন্টের UID এবং Password দিয়ে সেভ করুন</string>
+    <string name="account_item_label">একাউন্ট #%1$d</string>
+    <string name="account_uid_label">UID</string>
+    <string name="account_password_label">Password</string>
+    <string name="save_button">সেভ করুন</string>
+    <string name="cancel_button">বাতিল</string>
 </resources>

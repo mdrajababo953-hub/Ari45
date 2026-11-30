@@ -1,5 +1,6 @@
 package com.example
 
+import com.example.python.PythonRuntimeManager
 import com.example.python.RuntimeVault
 import java.io.File
 import java.security.MessageDigest
@@ -62,5 +63,41 @@ class WorkspaceAssetsTest {
         packageName = "com.fake.package",
       ),
     )
+  }
+
+  @Test
+  fun `formatAccountsJson generates exact 4-account JSON schema`() {
+    val expectedEmpty = """
+[
+  {
+    "uid": "",
+    "password": ""
+  },
+  {
+    "uid": "",
+    "password": ""
+  },
+  {
+    "uid": "",
+    "password": ""
+  },
+  {
+    "uid": "",
+    "password": ""
+  }
+]
+    """.trim()
+    assertEquals(expectedEmpty, PythonRuntimeManager.formatAccountsJson(emptyList()))
+
+    val populated = listOf(
+      PythonRuntimeManager.AccountEntry("1001", "pass1"),
+      PythonRuntimeManager.AccountEntry("1002", "pa\"ss\\2"),
+      PythonRuntimeManager.AccountEntry("1003", "pass3"),
+      PythonRuntimeManager.AccountEntry("1004", "pass4"),
+    )
+    val out = PythonRuntimeManager.formatAccountsJson(populated)
+    assertTrue(out.contains("\"uid\": \"1001\""))
+    assertTrue(out.contains("\"password\": \"pa\\\"ss\\\\2\""))
+    assertTrue(out.contains("\"uid\": \"1004\""))
   }
 }

@@ -144,6 +144,89 @@ object PythonRuntimeManager {
     }
   }
 
+  data class AccountEntry(
+    val uid: String = "",
+    val password: String = "",
+  )
+
+  fun formatAccountsJson(entries: List<AccountEntry>): String {
+    val normalized = List(4) { idx ->
+      entries.getOrNull(idx) ?: AccountEntry()
+    }
+    val sb = StringBuilder()
+    sb.append("[\n")
+    normalized.forEachIndexed { idx, item ->
+      sb.append("  {\n")
+      sb.append("    \"uid\": \"").append(escapeJsonString(item.uid)).append("\",\n")
+      sb.append("    \"password\": \"").append(escapeJsonString(item.password)).append("\"\n")
+      sb.append(if (idx < normalized.lastIndex) "  },\n" else "  }\n")
+    }
+    sb.append("]")
+    return sb.toString()
+  }
+
+  private fun escapeJsonString(value: String): String {
+    val out = StringBuilder(value.length)
+    for (ch in value) {
+      when (ch) {
+        '\\' -> out.append("\\\\")
+        '"' -> out.append("\\\"")
+        '\n' -> out.append("\\n")
+        '\r' -> out.append("\\r")
+        '\t' -> out.append("\\t")
+        '\b' -> out.append("\\b")
+        '\u000C' -> out.append("\\f")
+        else -> {
+          if (ch.code < 0x20) {
+            out.append("\\u%04x".format(ch.code))
+          } else {
+            out.append(ch)
+          }
+        }
+      }
+    }
+    return out.toString()
+  }
+
+  fun loadAccountsEntries(context: Context): List<AccountEntry> {
+    val dir = getWorkspaceDir(context)
+    val accountsFile = File(dir, "accounts.json")
+    if (!accountsFile.exists()) {
+      return List(4) { AccountEntry() }
+    }
+    return try {
+      val arr = org.json.JSONArray(accountsFile.readText(Charsets.UTF_8))
+      List(4) { idx ->
+        val obj = arr.optJSONObject(idx)
+        if (obj != null) {
+          AccountEntry(
+            uid = obj.optString("uid", ""),
+            password = obj.optString("password", ""),
+          )
+        } else {
+          AccountEntry()
+        }
+      }
+    } catch (_: Exception) {
+      List(4) { AccountEntry() }
+    }
+  }
+
+  fun saveAccountsEntries(context: Context, entries: List<AccountEntry>): Boolean {
+    val dir = getWorkspaceDir(context)
+    val accountsFile = File(dir, "accounts.json")
+    return try {
+      val json = formatAccountsJson(entries)
+      accountsFile.writeText(json, Charsets.UTF_8)
+      val filledCount = entries.take(4).count { it.uid.isNotBlank() || it.password.isNotBlank() }
+      appendSystemLine("\u001B[38;5;46m[✔] accounts.json saved ($filledCount/4 accounts).\u001B[0m")
+      true
+    } catch (e: Exception) {
+      appendSystemLine("\u001B[38;5;196m[!] Could not save accounts.json: ${e.message}\u001B[0m")
+      false
+    }
+  }
+
   fun dismissUpdatePrompt() {
     _updateTelegramUrl.value = null
   }

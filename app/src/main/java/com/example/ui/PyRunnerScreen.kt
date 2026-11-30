@@ -42,6 +42,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -53,19 +54,26 @@ import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.OpenInNew
 import androidx.compose.material.icons.automirrored.filled.Send
+import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.ArrowDownward
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.ContentCopy
+import androidx.compose.material.icons.filled.Key
 import androidx.compose.material.icons.filled.Link
+import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.PersonRemove
 import androidx.compose.material.icons.filled.PictureInPictureAlt
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.RocketLaunch
+import androidx.compose.material.icons.filled.Save
 import androidx.compose.material.icons.filled.Stop
+import androidx.compose.material.icons.filled.Visibility
+import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
@@ -73,6 +81,8 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.IconButtonDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SmallFloatingActionButton
 import androidx.compose.material3.Surface
@@ -83,6 +93,7 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -109,6 +120,8 @@ import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntOffset
@@ -124,6 +137,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.example.R
 import com.example.python.IntegrityGuard
+import com.example.python.PythonRuntimeManager
 import com.example.python.RunnerStatus
 import com.example.python.TerminalLine
 import com.example.ui.theme.CyberViolet
@@ -236,6 +250,8 @@ fun PyRunnerScreen(
     end = Offset(glowPhase + 620f, 620f),
   )
 
+  var showAccountsDialog by remember { mutableStateOf(false) }
+
   state.updateTelegramUrl?.let { updateUrl ->
     PremiumUpdateDialog(
       updateUrl = updateUrl,
@@ -250,6 +266,18 @@ fun PyRunnerScreen(
         }
       },
       onDismiss = viewModel::dismissUpdatePrompt,
+    )
+  }
+
+  if (showAccountsDialog) {
+    AccountsEditorDialog(
+      initialAccounts = remember { viewModel.loadAccounts() },
+      neonEdgeBrush = neonEdgeBrush,
+      onSave = { entries ->
+        viewModel.saveAccounts(entries)
+        showAccountsDialog = false
+      },
+      onDismiss = { showAccountsDialog = false },
     )
   }
 
@@ -316,6 +344,7 @@ fun PyRunnerScreen(
             status = state.runnerStatus,
             neonBrush = neonEdgeBrush,
             imeBottomPx = imeBottomPx,
+            onAddAccounts = { showAccountsDialog = true },
             onDeleteAccounts = viewModel::deleteAccounts,
             modifier = Modifier
               .weight(1f)
@@ -692,6 +721,7 @@ private fun CyberTerminalStage(
   status: RunnerStatus,
   neonBrush: Brush,
   imeBottomPx: Int,
+  onAddAccounts: () -> Unit,
   onDeleteAccounts: () -> Unit,
   modifier: Modifier = Modifier,
 ) {
@@ -749,6 +779,19 @@ private fun CyberTerminalStage(
             style = MaterialTheme.typography.labelSmall,
             color = if (status == RunnerStatus.RUNNING) NeonEmerald else ElectricCyan,
           )
+          IconButton(
+            onClick = onAddAccounts,
+            modifier = Modifier
+              .size(48.dp)
+              .testTag("add_accounts_button"),
+          ) {
+            Icon(
+              imageVector = Icons.Default.Add,
+              contentDescription = stringResource(R.string.cd_add_accounts),
+              tint = ElectricCyan,
+              modifier = Modifier.size(20.dp),
+            )
+          }
           IconButton(
             onClick = onDeleteAccounts,
             modifier = Modifier
@@ -1125,6 +1168,252 @@ private fun PremiumUpdateDialog(
               text = stringResource(R.string.update_close),
               style = MaterialTheme.typography.labelMedium,
               color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+          }
+        }
+      }
+    }
+  }
+}
+
+@Composable
+private fun AccountsEditorDialog(
+  initialAccounts: List<PythonRuntimeManager.AccountEntry>,
+  neonEdgeBrush: Brush,
+  onSave: (List<PythonRuntimeManager.AccountEntry>) -> Unit,
+  onDismiss: () -> Unit,
+) {
+  val entries = remember {
+    mutableStateListOf<PythonRuntimeManager.AccountEntry>().apply {
+      addAll(List(4) { idx -> initialAccounts.getOrNull(idx) ?: PythonRuntimeManager.AccountEntry() })
+    }
+  }
+  var showPasswords by remember { mutableStateOf(true) }
+
+  Dialog(
+    onDismissRequest = onDismiss,
+    properties = DialogProperties(usePlatformDefaultWidth = false),
+  ) {
+    Surface(
+      shape = RoundedCornerShape(22.dp),
+      color = MaterialTheme.colorScheme.surface,
+      border = BorderStroke(1.6.dp, neonEdgeBrush),
+      tonalElevation = 12.dp,
+      shadowElevation = 24.dp,
+      modifier = Modifier
+        .fillMaxWidth()
+        .padding(horizontal = 16.dp, vertical = 16.dp)
+        .widthIn(max = 460.dp)
+        .imePadding()
+        .testTag("accounts_editor_dialog"),
+    ) {
+      Column(
+        modifier = Modifier
+          .fillMaxWidth()
+          .background(
+            Brush.verticalGradient(
+              colors = listOf(
+                ElectricCyan.copy(alpha = 0.12f),
+                CyberViolet.copy(alpha = 0.06f),
+                Color.Transparent,
+              ),
+            ),
+          )
+          .padding(16.dp),
+      ) {
+        Row(
+          modifier = Modifier.fillMaxWidth(),
+          verticalAlignment = Alignment.CenterVertically,
+          horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+          Column(modifier = Modifier.weight(1f)) {
+            Surface(
+              color = NeonEmerald.copy(alpha = 0.14f),
+              shape = RoundedCornerShape(999.dp),
+              border = BorderStroke(1.dp, NeonEmerald.copy(alpha = 0.4f)),
+            ) {
+              Text(
+                text = stringResource(R.string.accounts_dialog_badge),
+                style = MaterialTheme.typography.labelSmall,
+                color = NeonEmerald,
+                modifier = Modifier.padding(horizontal = 10.dp, vertical = 3.dp),
+              )
+            }
+            Spacer(modifier = Modifier.height(6.dp))
+            Text(
+              text = stringResource(R.string.accounts_dialog_title),
+              style = MaterialTheme.typography.titleMedium,
+              color = MaterialTheme.colorScheme.onSurface,
+            )
+            Text(
+              text = stringResource(R.string.accounts_dialog_subtitle),
+              style = MaterialTheme.typography.labelSmall,
+              color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+          }
+
+          IconButton(
+            onClick = { showPasswords = !showPasswords },
+            modifier = Modifier.size(48.dp),
+          ) {
+            Icon(
+              imageVector = if (showPasswords) Icons.Default.Visibility else Icons.Default.VisibilityOff,
+              contentDescription = null,
+              tint = ElectricCyan,
+              modifier = Modifier.size(20.dp),
+            )
+          }
+        }
+
+        Spacer(modifier = Modifier.height(10.dp))
+
+        Column(
+          modifier = Modifier
+            .fillMaxWidth()
+            .weight(1f, fill = false)
+            .verticalScroll(rememberScrollState()),
+          verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+          entries.forEachIndexed { idx, entry ->
+            Surface(
+              shape = RoundedCornerShape(14.dp),
+              color = MaterialTheme.colorScheme.surfaceContainerLowest,
+              border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.7f)),
+              modifier = Modifier.fillMaxWidth(),
+            ) {
+              Column(
+                modifier = Modifier
+                  .fillMaxWidth()
+                  .padding(horizontal = 12.dp, vertical = 10.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+              ) {
+                Text(
+                  text = stringResource(R.string.account_item_label, idx + 1),
+                  style = MaterialTheme.typography.labelMedium,
+                  color = ElectricCyan,
+                )
+                OutlinedTextField(
+                  value = entry.uid,
+                  onValueChange = { newUid ->
+                    entries[idx] = entries[idx].copy(uid = newUid)
+                  },
+                  label = { Text(stringResource(R.string.account_uid_label)) },
+                  leadingIcon = {
+                    Icon(
+                      imageVector = Icons.Default.Person,
+                      contentDescription = null,
+                      tint = ElectricCyan,
+                      modifier = Modifier.size(18.dp),
+                    )
+                  },
+                  singleLine = true,
+                  textStyle = TextStyle(
+                    fontFamily = JetBrainsMonoFamily,
+                    fontSize = 13.sp,
+                    color = MaterialTheme.colorScheme.onSurface,
+                  ),
+                  keyboardOptions = KeyboardOptions(
+                    keyboardType = KeyboardType.Ascii,
+                    imeAction = ImeAction.Next,
+                  ),
+                  colors = OutlinedTextFieldDefaults.colors(
+                    focusedBorderColor = ElectricCyan,
+                    unfocusedBorderColor = MaterialTheme.colorScheme.outline,
+                    focusedLabelColor = ElectricCyan,
+                    unfocusedLabelColor = MaterialTheme.colorScheme.onSurfaceVariant,
+                  ),
+                  modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("account_uid_$idx"),
+                )
+
+                OutlinedTextField(
+                  value = entry.password,
+                  onValueChange = { newPass ->
+                    entries[idx] = entries[idx].copy(password = newPass)
+                  },
+                  label = { Text(stringResource(R.string.account_password_label)) },
+                  leadingIcon = {
+                    Icon(
+                      imageVector = Icons.Default.Key,
+                      contentDescription = null,
+                      tint = NeonEmerald,
+                      modifier = Modifier.size(18.dp),
+                    )
+                  },
+                  singleLine = true,
+                  visualTransformation = if (showPasswords) {
+                    VisualTransformation.None
+                  } else {
+                    PasswordVisualTransformation()
+                  },
+                  textStyle = TextStyle(
+                    fontFamily = JetBrainsMonoFamily,
+                    fontSize = 13.sp,
+                    color = MaterialTheme.colorScheme.onSurface,
+                  ),
+                  keyboardOptions = KeyboardOptions(
+                    keyboardType = KeyboardType.Ascii,
+                    imeAction = if (idx == 3) ImeAction.Done else ImeAction.Next,
+                  ),
+                  colors = OutlinedTextFieldDefaults.colors(
+                    focusedBorderColor = NeonEmerald,
+                    unfocusedBorderColor = MaterialTheme.colorScheme.outline,
+                    focusedLabelColor = NeonEmerald,
+                    unfocusedLabelColor = MaterialTheme.colorScheme.onSurfaceVariant,
+                  ),
+                  modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("account_password_$idx"),
+                )
+              }
+            }
+          }
+        }
+
+        Spacer(modifier = Modifier.height(14.dp))
+
+        Row(
+          modifier = Modifier.fillMaxWidth(),
+          horizontalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+          OutlinedButton(
+            onClick = onDismiss,
+            shape = RoundedCornerShape(999.dp),
+            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+            modifier = Modifier
+              .weight(1f)
+              .height(48.dp)
+              .testTag("cancel_accounts_button"),
+          ) {
+            Text(
+              text = stringResource(R.string.cancel_button),
+              style = MaterialTheme.typography.labelLarge,
+              color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+          }
+
+          Button(
+            onClick = { onSave(entries.toList()) },
+            shape = RoundedCornerShape(999.dp),
+            colors = ButtonDefaults.buttonColors(
+              containerColor = NeonEmerald,
+              contentColor = MaterialTheme.colorScheme.onPrimary,
+            ),
+            modifier = Modifier
+              .weight(1.4f)
+              .height(48.dp)
+              .testTag("save_accounts_button"),
+          ) {
+            Icon(
+              imageVector = Icons.Default.Save,
+              contentDescription = null,
+              modifier = Modifier.size(18.dp),
+            )
+            Spacer(modifier = Modifier.width(6.dp))
+            Text(
+              text = stringResource(R.string.save_button),
+              style = MaterialTheme.typography.labelLarge,
             )
           }
         }

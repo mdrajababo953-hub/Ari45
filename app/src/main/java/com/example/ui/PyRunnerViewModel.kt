@@ -116,6 +116,14 @@ class PyRunnerViewModel(application: Application) : AndroidViewModel(application
     PythonRuntimeManager.deleteAccountsFile(getApplication())
   }
 
+  fun loadAccounts(): List<PythonRuntimeManager.AccountEntry> {
+    return PythonRuntimeManager.loadAccountsEntries(getApplication())
+  }
+
+  fun saveAccounts(entries: List<PythonRuntimeManager.AccountEntry>): Boolean {
+    return PythonRuntimeManager.saveAccountsEntries(getApplication(), entries)
+  }
+
   fun dismissUpdatePrompt() {
     PythonRuntimeManager.dismissUpdatePrompt()
   }
