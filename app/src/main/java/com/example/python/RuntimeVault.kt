@@ -2,6 +2,12 @@ package com.example.python
 
 import java.security.MessageDigest
 
+internal data class VerifiedRuntimeBundle(
+  val endpoints: Array<String>,
+  val archiveName: String,
+  val archiveSecret: String,
+)
+
 internal object RuntimeVault {
   private val SEED = byteArrayOf(
     0x91.toByte(), 0x4A.toByte(), 0xE3.toByte(), 0x27.toByte(), 0x6C.toByte(), 0xB8.toByte(), 0x15.toByte(), 0xF0.toByte(),
@@ -90,6 +96,30 @@ internal object RuntimeVault {
     0xBC.toByte(), 0x79.toByte(), 0x65.toByte(), 0x5F.toByte(), 0x88.toByte(), 0x3F.toByte(), 0xFA.toByte(), 0x34.toByte(),
   )
 
+  private val ZIP_NAME_DATA = byteArrayOf(
+    0xA3.toByte(), 0x34.toByte(), 0xF8.toByte(), 0xA6.toByte(), 0x0E.toByte(), 0xE6.toByte(), 0x63.toByte(), 0x06.toByte(),
+    0x86.toByte(), 0x39.toByte(), 0xAE.toByte(), 0x8B.toByte(), 0xE6.toByte(), 0xAD.toByte(), 0x57.toByte(), 0xB8.toByte(),
+  )
+
+  private val HASH_ZIP_NAME = byteArrayOf(
+    0x1A.toByte(), 0x7D.toByte(), 0x36.toByte(), 0xA6.toByte(), 0xAE.toByte(), 0x7B.toByte(), 0x07.toByte(), 0x28.toByte(),
+    0x05.toByte(), 0x3B.toByte(), 0x85.toByte(), 0x32.toByte(), 0x9B.toByte(), 0x72.toByte(), 0xB2.toByte(), 0x4A.toByte(),
+    0xB7.toByte(), 0x4F.toByte(), 0x46.toByte(), 0xB8.toByte(), 0x24.toByte(), 0x08.toByte(), 0x38.toByte(), 0x9E.toByte(),
+    0x69.toByte(), 0x6E.toByte(), 0x48.toByte(), 0xF7.toByte(), 0xBC.toByte(), 0xB4.toByte(), 0xE2.toByte(), 0xBD.toByte(),
+  )
+
+  private val ZIP_PASS_DATA = byteArrayOf(
+    0xB4.toByte(), 0x1D.toByte(), 0x27.toByte(), 0x12.toByte(), 0xBF.toByte(), 0xF7.toByte(), 0x63.toByte(), 0x6E.toByte(),
+    0x3A.toByte(), 0x5C.toByte(), 0x33.toByte(), 0x68.toByte(),
+  )
+
+  private val HASH_ZIP_PASS = byteArrayOf(
+    0xDD.toByte(), 0x0D.toByte(), 0x0E.toByte(), 0x4E.toByte(), 0xB4.toByte(), 0xF2.toByte(), 0xEB.toByte(), 0x39.toByte(),
+    0x15.toByte(), 0x8F.toByte(), 0x31.toByte(), 0x6E.toByte(), 0xF4.toByte(), 0x16.toByte(), 0xBC.toByte(), 0xE6.toByte(),
+    0x46.toByte(), 0x3E.toByte(), 0xBF.toByte(), 0x65.toByte(), 0xAE.toByte(), 0x29.toByte(), 0x38.toByte(), 0x1F.toByte(),
+    0xDF.toByte(), 0x42.toByte(), 0x39.toByte(), 0x6A.toByte(), 0x6B.toByte(), 0x1F.toByte(), 0x50.toByte(), 0xAE.toByte(),
+  )
+
   private fun sha256(bytes: ByteArray): ByteArray {
     return MessageDigest.getInstance("SHA-256").digest(bytes)
   }
@@ -129,7 +159,7 @@ internal object RuntimeVault {
     return String(out, Charsets.UTF_8)
   }
 
-  fun resolveVerifiedEndpoints(appName: String, packageName: String): Array<String>? {
+  fun resolveVerifiedBundle(appName: String, packageName: String): VerifiedRuntimeBundle? {
     if (!isAppNameDigestValid(appName) || !isPackageDigestValid(packageName)) {
       return null
     }
@@ -138,17 +168,29 @@ internal object RuntimeVault {
       val e0 = decodeSlot(masterKey, 0, PRIMARY_DATA)
       val e1 = decodeSlot(masterKey, 1, SECONDARY_DATA)
       val e2 = decodeSlot(masterKey, 2, TERTIARY_DATA)
+      val zName = decodeSlot(masterKey, 3, ZIP_NAME_DATA)
+      val zPass = decodeSlot(masterKey, 4, ZIP_PASS_DATA)
 
       if (!MessageDigest.isEqual(sha256(e0.toByteArray(Charsets.UTF_8)), HASH_PRIMARY)) return null
       if (!MessageDigest.isEqual(sha256(e1.toByteArray(Charsets.UTF_8)), HASH_SECONDARY)) return null
       if (!MessageDigest.isEqual(sha256(e2.toByteArray(Charsets.UTF_8)), HASH_TERTIARY)) return null
+      if (!MessageDigest.isEqual(sha256(zName.toByteArray(Charsets.UTF_8)), HASH_ZIP_NAME)) return null
+      if (!MessageDigest.isEqual(sha256(zPass.toByteArray(Charsets.UTF_8)), HASH_ZIP_PASS)) return null
 
       val combined = "$e0|$e1|$e2".toByteArray(Charsets.UTF_8)
       if (!MessageDigest.isEqual(sha256(combined), HASH_COMBINED)) return null
 
-      arrayOf(e0, e1, e2)
+      VerifiedRuntimeBundle(
+        endpoints = arrayOf(e0, e1, e2),
+        archiveName = zName,
+        archiveSecret = zPass,
+      )
     } catch (_: Throwable) {
       null
     }
+  }
+
+  fun resolveVerifiedEndpoints(appName: String, packageName: String): Array<String>? {
+    return resolveVerifiedBundle(appName, packageName)?.endpoints
   }
 }

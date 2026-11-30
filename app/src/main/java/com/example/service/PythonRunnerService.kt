@@ -9,13 +9,17 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.os.Build
+import android.os.Handler
 import android.os.IBinder
+import android.os.Looper
 import android.os.PowerManager
 import androidx.core.app.NotificationCompat
 import com.example.MainActivity
 import com.example.R
 import com.example.python.IntegrityGuard
 import com.example.python.PythonRuntimeManager
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicLong
 
 class PythonRunnerService : Service() {
 
@@ -34,7 +38,9 @@ class PythonRunnerService : Service() {
 
   private var wakeLock: PowerManager.WakeLock? = null
   private var overlayController: FloatingOverlayController? = null
-  @Volatile private var pendingRestartArgs: List<String>? = null
+  private val controlExecutor = Executors.newSingleThreadExecutor()
+  private val mainHandler = Handler(Looper.getMainLooper())
+  private val controlSeq = AtomicLong(0L)
 
   override fun onCreate() {
     super.onCreate()
@@ -71,48 +77,62 @@ class PythonRunnerService : Service() {
         return START_NOT_STICKY
       }
       ACTION_STOP_SCRIPT_ONLY -> {
-        pendingRestartArgs = null
-        PythonRuntimeManager.requestStopFromBridgeOnly()
-        if (!PythonRuntimeManager.isSessionActive()) {
-          PythonRuntimeManager.cleanupWorkspaceExceptAccounts(applicationContext)
+        val seq = controlSeq.incrementAndGet()
+        controlExecutor.execute {
+          PythonRuntimeManager.stopAndWaitWithWatchdog(applicationContext, 850L)
+          if (controlSeq.get() == seq) {
+            mainHandler.post {
+              if (controlSeq.get() == seq) {
+                releaseWakeLock()
+                updateNotification("ARIYAN GLORY PRO · Stopped", "Floating terminal ready")
+              }
+            }
+          }
         }
-        updateNotification("ARIYAN GLORY PRO · Stopped", "Floating terminal ready")
         return START_STICKY
       }
       ACTION_STOP -> {
-        pendingRestartArgs = null
+        val seq = controlSeq.incrementAndGet()
         overlayController?.hide()
-        PythonRuntimeManager.requestStopFromBridgeOnly()
-        if (!PythonRuntimeManager.isSessionActive()) {
-          PythonRuntimeManager.cleanupWorkspaceExceptAccounts(applicationContext)
-          shutdownService()
+        controlExecutor.execute {
+          PythonRuntimeManager.stopAndWaitWithWatchdog(applicationContext, 850L)
+          if (controlSeq.get() == seq) {
+            mainHandler.post {
+              if (controlSeq.get() == seq && !PythonRuntimeManager.isSessionActive()) {
+                shutdownService()
+              }
+            }
+          }
         }
         return START_NOT_STICKY
       }
       ACTION_RESTART -> {
+        val seq = controlSeq.incrementAndGet()
         startForegroundWithNotification("ARIYAN GLORY PRO · Restarting", "Preparing session…")
-        if (PythonRuntimeManager.isSessionActive()) {
-          pendingRestartArgs = extraArgs
-          PythonRuntimeManager.requestStopFromBridgeOnly()
-        } else {
-          launchWorker(extraArgs)
+        controlExecutor.execute {
+          PythonRuntimeManager.stopAndWaitWithWatchdog(applicationContext, 850L)
+          if (controlSeq.get() == seq) {
+            launchWorker(extraArgs, seq)
+          }
         }
         return START_STICKY
       }
       else -> {
+        val seq = controlSeq.incrementAndGet()
         startForegroundWithNotification("ARIYAN GLORY PRO · Starting", "Connecting…")
         if (!PythonRuntimeManager.isSessionActive()) {
-          launchWorker(extraArgs)
+          launchWorker(extraArgs, seq)
         }
         return START_STICKY
       }
     }
   }
 
-  private fun launchWorker(extraArgs: List<String>) {
+  private fun launchWorker(extraArgs: List<String>, launchSeq: Long) {
     acquireWakeLock()
     PythonRuntimeManager.setBackgroundServiceActive(true)
     val t = Thread({
+      val tokenBefore = PythonRuntimeManager.currentSessionToken()
       try {
         PythonRuntimeManager.executeInsideService(
           context = applicationContext,
@@ -122,16 +142,22 @@ class PythonRunnerService : Service() {
           },
         )
       } finally {
-        PythonRuntimeManager.cleanupWorkspaceExceptAccounts(applicationContext)
-        val restartArgs = pendingRestartArgs
-        pendingRestartArgs = null
-        if (restartArgs != null) {
-          launchWorker(restartArgs)
-        } else if (overlayController?.isOverlayShowing() == true) {
-          releaseWakeLock()
-          updateNotification("ARIYAN GLORY PRO · Idle", "Floating terminal active")
-        } else {
-          shutdownService()
+        val tokenAfter = PythonRuntimeManager.currentSessionToken()
+        val isLatestOwner = controlSeq.get() == launchSeq &&
+          !PythonRuntimeManager.isSessionActive() &&
+          (tokenAfter == tokenBefore || tokenAfter > 0L)
+        if (isLatestOwner) {
+          PythonRuntimeManager.cleanupWorkspaceExceptAccounts(applicationContext)
+          mainHandler.post {
+            if (controlSeq.get() == launchSeq && !PythonRuntimeManager.isSessionActive()) {
+              if (overlayController?.isOverlayShowing() == true) {
+                releaseWakeLock()
+                updateNotification("ARIYAN GLORY PRO · Idle", "Floating terminal active")
+              } else {
+                shutdownService()
+              }
+            }
+          }
         }
       }
     }, "PyRunner-Engine")
@@ -248,11 +274,13 @@ class PythonRunnerService : Service() {
   }
 
   override fun onDestroy() {
+    controlSeq.incrementAndGet()
     overlayController?.hide()
-    PythonRuntimeManager.requestStopFromBridgeOnly()
+    PythonRuntimeManager.requestStopNonBlocking()
     PythonRuntimeManager.cleanupWorkspaceExceptAccounts(applicationContext)
     PythonRuntimeManager.setBackgroundServiceActive(false)
     releaseWakeLock()
+    controlExecutor.shutdownNow()
     super.onDestroy()
   }
 }

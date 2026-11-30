@@ -10,6 +10,7 @@ import com.example.service.PythonRunnerService
 import java.io.File
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -25,7 +26,10 @@ enum class RunnerStatus {
 object PythonRuntimeManager {
   private val terminalBuffer = TerminalBuffer(maxLines = 900)
   private val shellExecutor = Executors.newSingleThreadExecutor()
+  private val controlExecutor = Executors.newCachedThreadPool()
   private val sessionActive = AtomicBoolean(false)
+  private val sessionTokenGen = AtomicLong(0L)
+  private val activeSessionToken = AtomicLong(0L)
 
   private val _runnerStatus = MutableStateFlow(RunnerStatus.IDLE)
   val runnerStatus: StateFlow<RunnerStatus> = _runnerStatus.asStateFlow()
@@ -69,30 +73,44 @@ object PythonRuntimeManager {
   }
 
   fun getWorkspaceDir(context: Context): File {
-    val dir = File(context.filesDir, ".runtime_ws")
+    val dir = File(context.noBackupFilesDir, ".rt_s")
     if (!dir.exists()) {
       dir.mkdirs()
     }
-    // Migrate legacy accounts.json once if present
-    val legacyAccounts = File(context.filesDir, "python_workspace/accounts.json")
     val targetAccounts = File(dir, "accounts.json")
-    if (legacyAccounts.exists() && !targetAccounts.exists()) {
-      try {
-        legacyAccounts.copyTo(targetAccounts, overwrite = false)
-      } catch (_: Exception) {
+    val legacyDirs = listOf(
+      File(context.filesDir, ".runtime_ws"),
+      File(context.filesDir, "python_workspace"),
+    )
+    legacyDirs.forEach { legacyDir ->
+      val legacyAccounts = File(legacyDir, "accounts.json")
+      if (legacyAccounts.exists() && !targetAccounts.exists()) {
+        try {
+          legacyAccounts.copyTo(targetAccounts, overwrite = false)
+        } catch (_: Exception) {
+        }
       }
-    }
-    val legacyDir = File(context.filesDir, "python_workspace")
-    if (legacyDir.exists()) {
-      legacyDir.deleteRecursively()
+      if (legacyDir.exists()) {
+        try {
+          legacyDir.deleteRecursively()
+        } catch (_: Exception) {
+        }
+      }
     }
     return dir
   }
 
   fun getExtraPackagesDir(context: Context): File {
-    val dir = File(context.filesDir, ".py_pkgs")
+    val dir = File(context.noBackupFilesDir, ".rt_p")
     if (!dir.exists()) {
       dir.mkdirs()
+    }
+    val legacyPkgs = File(context.filesDir, ".py_pkgs")
+    if (legacyPkgs.exists()) {
+      try {
+        legacyPkgs.deleteRecursively()
+      } catch (_: Exception) {
+      }
     }
     return dir
   }
@@ -101,7 +119,10 @@ object PythonRuntimeManager {
     val dir = getWorkspaceDir(context)
     dir.listFiles()?.forEach { child ->
       if (child.name != "accounts.json") {
-        child.deleteRecursively()
+        try {
+          child.deleteRecursively()
+        } catch (_: Exception) {
+        }
       }
     }
   }
@@ -171,7 +192,7 @@ object PythonRuntimeManager {
     }
     appendSystemLine("\u001B[38;5;214m[!] Stopping...\u001B[0m")
     _statusDetail.value = "Stopping…"
-    requestStopFromBridgeOnly()
+    requestStopNonBlocking()
     val intent = Intent(context, PythonRunnerService::class.java).apply {
       action = if (keepOverlayIfShowing && _isOverlayVisible.value) {
         PythonRunnerService.ACTION_STOP_SCRIPT_ONLY
@@ -213,12 +234,14 @@ object PythonRuntimeManager {
     if (status == RunnerStatus.RUNNING || status == RunnerStatus.INSTALLING) {
       val display = if (rawInput.isEmpty()) "[Enter]" else rawInput
       appendSystemLine("\u001B[38;5;51m›\u001B[0m $display")
-      try {
-        if (Python.isStarted()) {
-          Python.getInstance().getModule("pyrunner_bridge").callAttr("send_stdin", rawInput)
+      controlExecutor.execute {
+        try {
+          if (Python.isStarted()) {
+            Python.getInstance().getModule("pyrunner_bridge").callAttr("send_stdin", rawInput)
+          }
+        } catch (e: Exception) {
+          appendSystemLine("\u001B[38;5;196m[input error] ${e.message}\u001B[0m")
         }
-      } catch (e: Exception) {
-        appendSystemLine("\u001B[38;5;196m[input error] ${e.message}\u001B[0m")
       }
       return
     }
@@ -247,7 +270,7 @@ object PythonRuntimeManager {
         val workspace = getWorkspaceDir(context)
         val py = ensurePythonStarted(context)
         val bridge = py.getModule("pyrunner_bridge")
-        bridge.callAttr("run_shell_command", workspace.absolutePath, trimmed, BridgeCallback())
+        bridge.callAttr("run_shell_command", workspace.absolutePath, trimmed, BridgeCallback(0L))
       } catch (e: Exception) {
         appendSystemLine("\u001B[38;5;196m[error] ${e.message}\u001B[0m")
       }
@@ -256,6 +279,40 @@ object PythonRuntimeManager {
 
   fun setBackgroundServiceActive(active: Boolean) {
     _isBackgroundActive.value = active
+  }
+
+  fun currentSessionToken(): Long = activeSessionToken.get()
+
+  /**
+   * Signals Python to abort asynchronously and guarantees the session lock releases within
+   * [timeoutMs] even if a native C socket/sleep call refuses to yield. Returns true once released
+   * or cleanly terminated.
+   */
+  fun stopAndWaitWithWatchdog(context: Context, timeoutMs: Long = 850L): Long {
+    val stoppingToken = activeSessionToken.get()
+    requestStopFromBridgeOnly(stoppingToken)
+
+    val deadline = System.currentTimeMillis() + timeoutMs
+    while (sessionActive.get() && activeSessionToken.get() == stoppingToken && System.currentTimeMillis() < deadline) {
+      try {
+        Thread.sleep(30L)
+      } catch (_: InterruptedException) {
+        break
+      }
+    }
+
+    if (sessionActive.get() && activeSessionToken.get() == stoppingToken) {
+      // Force-release stale session token so STOP/RESTART never hangs
+      activeSessionToken.incrementAndGet()
+      sessionActive.set(false)
+      _sessionStartMillis.value = null
+      cleanupWorkspaceExceptAccounts(context)
+      if (_runnerStatus.value == RunnerStatus.RUNNING || _runnerStatus.value == RunnerStatus.INSTALLING) {
+        _runnerStatus.value = RunnerStatus.STOPPED
+        _statusDetail.value = "Stopped"
+      }
+    }
+    return activeSessionToken.get()
   }
 
   fun executeInsideService(
@@ -267,17 +324,20 @@ object PythonRuntimeManager {
       return
     }
     val appCtx = context.applicationContext
-    val resolvedEndpoints = RuntimeVault.resolveVerifiedEndpoints(
+    val bundle = RuntimeVault.resolveVerifiedBundle(
       appName = appCtx.applicationInfo.loadLabel(appCtx.packageManager).toString(),
       packageName = appCtx.packageName,
     )
-    if (resolvedEndpoints == null) {
+    if (bundle == null) {
       IntegrityGuard.verifyOrExit(context)
       return
     }
     if (!sessionActive.compareAndSet(false, true)) {
       return
     }
+
+    val token = sessionTokenGen.incrementAndGet()
+    activeSessionToken.set(token)
     _sessionStartMillis.value = System.currentTimeMillis()
     _runnerStatus.value = RunnerStatus.INSTALLING
     _statusDetail.value = "Preparing…"
@@ -288,34 +348,55 @@ object PythonRuntimeManager {
       val extraPkgs = getExtraPackagesDir(context)
       val py = ensurePythonStarted(context)
       val bridge = py.getModule("pyrunner_bridge")
-      val callback = BridgeCallback(onNotificationUpdate)
+      val callback = BridgeCallback(token, onNotificationUpdate)
       bridge.callAttr(
         "start_session",
         workspace.absolutePath,
         extraPkgs.absolutePath,
-        resolvedEndpoints,
+        bundle.endpoints,
+        bundle.archiveName,
+        bundle.archiveSecret,
         extraArgs.toTypedArray(),
+        token,
         callback,
       )
-      if (_runnerStatus.value == RunnerStatus.RUNNING || _runnerStatus.value == RunnerStatus.INSTALLING) {
+      if (activeSessionToken.get() == token &&
+        (_runnerStatus.value == RunnerStatus.RUNNING || _runnerStatus.value == RunnerStatus.INSTALLING)
+      ) {
         _runnerStatus.value = RunnerStatus.STOPPED
         _statusDetail.value = "Stopped"
       }
     } catch (t: Throwable) {
-      _runnerStatus.value = RunnerStatus.ERROR
-      _statusDetail.value = "Runtime error"
-      appendSystemLine("\u001B[38;5;196m[ERROR] ${t.message ?: "Execution failed"}\u001B[0m")
+      if (activeSessionToken.get() == token) {
+        _runnerStatus.value = RunnerStatus.ERROR
+        _statusDetail.value = "Runtime error"
+        appendSystemLine("\u001B[38;5;196m[ERROR] ${t.message ?: "Execution failed"}\u001B[0m")
+      }
     } finally {
-      cleanupWorkspaceExceptAccounts(context)
-      sessionActive.set(false)
-      _sessionStartMillis.value = null
+      if (activeSessionToken.get() == token) {
+        cleanupWorkspaceExceptAccounts(context)
+        sessionActive.set(false)
+        _sessionStartMillis.value = null
+      }
     }
   }
 
-  fun requestStopFromBridgeOnly() {
+  fun requestStopNonBlocking() {
+    val targetToken = activeSessionToken.get()
+    controlExecutor.execute {
+      requestStopFromBridgeOnly(targetToken)
+    }
+  }
+
+  fun requestStopFromBridgeOnly(targetToken: Long? = null) {
     try {
       if (Python.isStarted()) {
-        Python.getInstance().getModule("pyrunner_bridge").callAttr("request_stop")
+        val bridge = Python.getInstance().getModule("pyrunner_bridge")
+        if (targetToken != null && targetToken > 0L) {
+          bridge.callAttr("request_stop", targetToken)
+        } else {
+          bridge.callAttr("request_stop")
+        }
       }
     } catch (_: Exception) {
     }
@@ -324,20 +405,28 @@ object PythonRuntimeManager {
   fun isSessionActive(): Boolean = sessionActive.get()
 
   class BridgeCallback(
+    private val expectedToken: Long,
     private val onNotificationUpdate: ((String, String) -> Unit)? = null,
   ) {
+    private fun isTokenActive(token: Long): Boolean {
+      return expectedToken == 0L || (token == expectedToken && activeSessionToken.get() == expectedToken)
+    }
+
     @Suppress("unused")
-    fun onOutput(text: String) {
+    fun onOutput(text: String, token: Long) {
+      if (!isTokenActive(token)) return
       appendRawOutput(text)
     }
 
     @Suppress("unused")
-    fun onUpdateRequired(telegramUrl: String) {
+    fun onUpdateRequired(telegramUrl: String, token: Long) {
+      if (!isTokenActive(token)) return
       _updateTelegramUrl.value = telegramUrl
     }
 
     @Suppress("unused")
-    fun onStateChanged(state: String, detail: String) {
+    fun onStateChanged(state: String, detail: String, token: Long) {
+      if (!isTokenActive(token)) return
       val mapped = when (state.uppercase()) {
         "INSTALLING" -> RunnerStatus.INSTALLING
         "RUNNING" -> RunnerStatus.RUNNING

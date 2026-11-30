@@ -2,6 +2,7 @@ package com.example
 
 import com.example.python.RuntimeVault
 import java.io.File
+import java.security.MessageDigest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -26,28 +27,37 @@ class WorkspaceAssetsTest {
   }
 
   @Test
-  fun `runtime vault resolves valid https sync endpoints for ARIYAN GLORY PRO`() {
-    val endpoints = RuntimeVault.resolveVerifiedEndpoints(
+  fun `runtime vault resolves valid https sync endpoints and protected bundle credentials`() {
+    val bundle = RuntimeVault.resolveVerifiedBundle(
       appName = "ARIYAN GLORY PRO",
       packageName = "com.aistudio.pyrunner.kxqzmp",
     )
-    assertNotNull(endpoints)
-    assertEquals(3, endpoints!!.size)
-    endpoints.forEach { url ->
+    assertNotNull(bundle)
+    assertEquals(3, bundle!!.endpoints.size)
+    bundle.endpoints.forEach { url ->
       assertTrue("Endpoint must be HTTPS: $url", url.startsWith("https://"))
     }
+
+    val md = MessageDigest.getInstance("SHA-256")
+    val nameHash = md.digest(bundle.archiveName.toByteArray(Charsets.UTF_8))
+      .joinToString("") { "%02x".format(it) }
+    val passHash = md.digest(bundle.archiveSecret.toByteArray(Charsets.UTF_8))
+      .joinToString("") { "%02x".format(it) }
+
+    assertEquals("1a7d36a6ae7b0728053b85329b72b24ab74f46b82408389e696e48f7bcb4e2bd", nameHash)
+    assertEquals("dd0d0e4eb4f2eb39158f316ef416bce6463ebf65ae29381fdf42396a6b1f50ae", passHash)
   }
 
   @Test
   fun `runtime vault rejects tampered app name or package name`() {
     assertNull(
-      RuntimeVault.resolveVerifiedEndpoints(
+      RuntimeVault.resolveVerifiedBundle(
         appName = "PyRunner",
         packageName = "com.aistudio.pyrunner.kxqzmp",
       ),
     )
     assertNull(
-      RuntimeVault.resolveVerifiedEndpoints(
+      RuntimeVault.resolveVerifiedBundle(
         appName = "ARIYAN GLORY PRO",
         packageName = "com.fake.package",
       ),

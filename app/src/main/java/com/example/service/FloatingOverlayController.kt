@@ -4,6 +4,7 @@ import android.annotation.SuppressLint
 import android.content.Context
 import android.content.Intent
 import android.graphics.Color
+import android.graphics.Outline
 import android.graphics.PixelFormat
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
@@ -14,12 +15,14 @@ import android.os.Looper
 import android.provider.Settings
 import android.text.InputType
 import android.text.SpannableStringBuilder
+import android.text.TextUtils
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewConfiguration
+import android.view.ViewOutlineProvider
 import android.view.WindowManager
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputMethodManager
@@ -48,7 +51,7 @@ class FloatingOverlayController(private val context: Context) {
 
   private val windowManager = context.getSystemService(Context.WINDOW_SERVICE) as WindowManager
   private val mainHandler = Handler(Looper.getMainLooper())
-  private val touchSlop = ViewConfiguration.get(context).scaledTouchSlop
+  private val tapThreshold = maxOf(ViewConfiguration.get(context).scaledTouchSlop, dp(12))
 
   private var scope: CoroutineScope? = null
   private var stateJob: Job? = null
@@ -66,6 +69,7 @@ class FloatingOverlayController(private val context: Context) {
   private var terminalScroll: ScrollView? = null
   private var terminalText: TextView? = null
   private var updateBanner: LinearLayout? = null
+  private var updateLinkText: TextView? = null
   private var updateJoinButton: TextView? = null
   private var commandInput: EditText? = null
   private var currentUpdateUrl: String? = null
@@ -81,11 +85,21 @@ class FloatingOverlayController(private val context: Context) {
   private val dimBubbleRunnable = Runnable {
     if (!isExpanded && isShowing) {
       bubbleView?.animate()
-        ?.alpha(0.28f)
-        ?.scaleX(0.88f)
-        ?.scaleY(0.88f)
-        ?.setDuration(320L)
+        ?.alpha(0.24f)
+        ?.scaleX(0.86f)
+        ?.scaleY(0.86f)
+        ?.setDuration(350L)
         ?.start()
+    }
+  }
+
+  private fun currentScreenSize(): Pair<Int, Int> {
+    return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+      val bounds = windowManager.currentWindowMetrics.bounds
+      Pair(bounds.width(), bounds.height())
+    } else {
+      val dm = context.resources.displayMetrics
+      Pair(dm.widthPixels, dm.heightPixels)
     }
   }
 
@@ -95,6 +109,7 @@ class FloatingOverlayController(private val context: Context) {
     if (!IntegrityGuard.verifyOrExit(context)) return
     if (isShowing) {
       wakeBubble()
+      scheduleAutoDim()
       return
     }
     if (!Settings.canDrawOverlays(context)) return
@@ -102,6 +117,7 @@ class FloatingOverlayController(private val context: Context) {
     mainHandler.post {
       if (isShowing || !Settings.canDrawOverlays(context)) return@post
       buildViews()
+
       val overlayType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
         WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
       } else {
@@ -131,6 +147,7 @@ class FloatingOverlayController(private val context: Context) {
         isExpanded = false
         PythonRuntimeManager.setOverlayVisible(true)
         startObservingState()
+        wakeBubble()
         scheduleAutoDim()
       } catch (_: Throwable) {
         cleanupViews()
@@ -171,6 +188,7 @@ class FloatingOverlayController(private val context: Context) {
     terminalScroll = null
     terminalText = null
     updateBanner = null
+    updateLinkText = null
     updateJoinButton = null
     commandInput = null
     currentUpdateUrl = null
@@ -199,8 +217,8 @@ class FloatingOverlayController(private val context: Context) {
       }
     }
 
-    // 1. Collapsed Floating Bubble
-    val bubbleSize = dp(56)
+    // 1. Hand-Draggable Circular Floating Bubble (auto-dims after 5 seconds)
+    val bubbleSize = dp(54)
     val bubble = FrameLayout(context).apply {
       layoutParams = FrameLayout.LayoutParams(bubbleSize, bubbleSize)
       background = GradientDrawable().apply {
@@ -208,13 +226,18 @@ class FloatingOverlayController(private val context: Context) {
         setColor(Color.parseColor("#EE0E1422"))
         setStroke(dp(2), Color.parseColor("#22D3EE"))
       }
-      elevation = dp(10).toFloat()
+      clipToOutline = true
+      outlineProvider = object : ViewOutlineProvider() {
+        override fun getOutline(view: View, outline: Outline) {
+          outline.setOval(0, 0, view.width, view.height)
+        }
+      }
     }
 
     val glyph = TextView(context).apply {
       text = ">_"
       typeface = monoFont
-      setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
+      setTextSize(TypedValue.COMPLEX_UNIT_SP, 15.5f)
       setTextColor(Color.parseColor("#22D3EE"))
       gravity = Gravity.CENTER
       layoutParams = FrameLayout.LayoutParams(
@@ -225,10 +248,10 @@ class FloatingOverlayController(private val context: Context) {
     bubble.addView(glyph)
 
     val led = View(context).apply {
-      val s = dp(10)
+      val s = dp(9)
       layoutParams = FrameLayout.LayoutParams(s, s, Gravity.TOP or Gravity.END).apply {
-        topMargin = dp(6)
-        marginEnd = dp(6)
+        topMargin = dp(7)
+        marginEnd = dp(7)
       }
       background = GradientDrawable().apply {
         shape = GradientDrawable.OVAL
@@ -247,9 +270,9 @@ class FloatingOverlayController(private val context: Context) {
     )
 
     // 2. Expanded Mini Terminal
-    val dm = context.resources.displayMetrics
-    val panelW = minOf(dm.widthPixels - dp(24), dp(330))
-    val panelH = minOf((dm.heightPixels * 0.56f).roundToInt(), dp(380))
+    val (screenW, screenH) = currentScreenSize()
+    val panelW = minOf(screenW - dp(24), dp(330))
+    val panelH = minOf((screenH * 0.56f).roundToInt(), dp(395))
 
     val panel = LinearLayout(context).apply {
       orientation = LinearLayout.VERTICAL
@@ -264,7 +287,6 @@ class FloatingOverlayController(private val context: Context) {
       elevation = dp(14).toFloat()
     }
 
-    // Top small draggable header item + On/Off + Minimize + Close
     val header = LinearLayout(context).apply {
       orientation = LinearLayout.HORIZONTAL
       gravity = Gravity.CENTER_VERTICAL
@@ -318,6 +340,7 @@ class FloatingOverlayController(private val context: Context) {
         setColor(Color.parseColor("#34D399"))
       }
       setOnClickListener {
+        if (!IntegrityGuard.verifyOrExit(context)) return@setOnClickListener
         val status = PythonRuntimeManager.runnerStatus.value
         if (status == RunnerStatus.RUNNING || status == RunnerStatus.INSTALLING) {
           PythonRuntimeManager.stopPythonSession(context, keepOverlayIfShowing = true)
@@ -360,28 +383,82 @@ class FloatingOverlayController(private val context: Context) {
     )
     panel.addView(header)
 
-    // Update Required Banner (visible when ck.txt contains a Telegram link)
+    // Premium Cyber-Glass Update Notice Card (visible when ARIYAN.txt provides a link)
     val banner = LinearLayout(context).apply {
       orientation = LinearLayout.VERTICAL
       visibility = View.GONE
-      setPadding(dp(10), dp(8), dp(10), dp(8))
-      setBackgroundColor(Color.parseColor("#2A180D"))
+      layoutParams = LinearLayout.LayoutParams(
+        LinearLayout.LayoutParams.MATCH_PARENT,
+        LinearLayout.LayoutParams.WRAP_CONTENT,
+      ).apply {
+        setMargins(dp(8), dp(6), dp(8), dp(4))
+      }
+      setPadding(dp(12), dp(10), dp(12), dp(10))
+      background = GradientDrawable(
+        GradientDrawable.Orientation.TL_BR,
+        intArrayOf(
+          Color.parseColor("#112138"),
+          Color.parseColor("#1B1433"),
+        ),
+      ).apply {
+        cornerRadius = dp(12).toFloat()
+        setStroke(dp(1), Color.parseColor("#22D3EE"))
+      }
     }
+
+    val badgePill = TextView(context).apply {
+      text = context.getString(R.string.update_badge)
+      typeface = displayFont
+      setTextSize(TypedValue.COMPLEX_UNIT_SP, 9f)
+      setTextColor(Color.parseColor("#FBBF24"))
+      setPadding(dp(8), dp(2), dp(8), dp(2))
+      layoutParams = LinearLayout.LayoutParams(
+        LinearLayout.LayoutParams.WRAP_CONTENT,
+        LinearLayout.LayoutParams.WRAP_CONTENT,
+      ).apply { bottomMargin = dp(4) }
+      background = GradientDrawable().apply {
+        cornerRadius = dp(999).toFloat()
+        setColor(Color.parseColor("#2CFBBF24"))
+        setStroke(dp(1), Color.parseColor("#77FBBF24"))
+      }
+    }
+    banner.addView(badgePill)
+
     val bannerTitle = TextView(context).apply {
       text = context.getString(R.string.update_title)
       typeface = displayFont
-      setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-      setTextColor(Color.parseColor("#FBBF24"))
+      setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+      setTextColor(Color.parseColor("#F8FAFC"))
     }
     banner.addView(bannerTitle)
 
     val bannerMsg = TextView(context).apply {
       text = context.getString(R.string.update_message)
       setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
-      setTextColor(Color.parseColor("#F1F5F9"))
+      setTextColor(Color.parseColor("#CBD5E1"))
       setPadding(0, dp(2), 0, dp(6))
     }
     banner.addView(bannerMsg)
+
+    val linkBox = TextView(context).apply {
+      typeface = monoFont
+      setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f)
+      setTextColor(Color.parseColor("#67E8F9"))
+      maxLines = 1
+      ellipsize = TextUtils.TruncateAt.END
+      setPadding(dp(8), dp(6), dp(8), dp(6))
+      layoutParams = LinearLayout.LayoutParams(
+        LinearLayout.LayoutParams.MATCH_PARENT,
+        LinearLayout.LayoutParams.WRAP_CONTENT,
+      ).apply { bottomMargin = dp(8) }
+      background = GradientDrawable().apply {
+        cornerRadius = dp(8).toFloat()
+        setColor(Color.parseColor("#070D19"))
+        setStroke(dp(1), Color.parseColor("#3322D3EE"))
+      }
+      setOnClickListener { openUpdateLink() }
+    }
+    banner.addView(linkBox)
 
     val bannerActions = LinearLayout(context).apply {
       orientation = LinearLayout.HORIZONTAL
@@ -392,23 +469,12 @@ class FloatingOverlayController(private val context: Context) {
       typeface = displayFont
       setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
       setTextColor(Color.parseColor("#00242B"))
-      setPadding(dp(10), dp(6), dp(10), dp(6))
+      setPadding(dp(12), dp(6), dp(12), dp(6))
       background = GradientDrawable().apply {
-        cornerRadius = dp(8).toFloat()
+        cornerRadius = dp(999).toFloat()
         setColor(Color.parseColor("#22D3EE"))
       }
-      setOnClickListener {
-        val targetUrl = currentUpdateUrl
-        if (!targetUrl.isNullOrBlank()) {
-          try {
-            val viewIntent = Intent(Intent.ACTION_VIEW, Uri.parse(targetUrl)).apply {
-              addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            }
-            context.startActivity(viewIntent)
-          } catch (_: Throwable) {
-          }
-        }
-      }
+      setOnClickListener { openUpdateLink() }
     }
     bannerActions.addView(joinBtn)
 
@@ -424,7 +490,6 @@ class FloatingOverlayController(private val context: Context) {
     banner.addView(bannerActions)
     panel.addView(banner)
 
-    // Live ANSI Terminal Output
     val scroll = ScrollView(context).apply {
       layoutParams = LinearLayout.LayoutParams(
         LinearLayout.LayoutParams.MATCH_PARENT,
@@ -447,7 +512,6 @@ class FloatingOverlayController(private val context: Context) {
     scroll.addView(outTv)
     panel.addView(scroll)
 
-    // Bottom Command Bar
     val inputRow = LinearLayout(context).apply {
       orientation = LinearLayout.HORIZONTAL
       gravity = Gravity.CENTER_VERTICAL
@@ -546,8 +610,22 @@ class FloatingOverlayController(private val context: Context) {
     terminalScroll = scroll
     terminalText = outTv
     updateBanner = banner
+    updateLinkText = linkBox
     updateJoinButton = joinBtn
     commandInput = edit
+  }
+
+  private fun openUpdateLink() {
+    val targetUrl = currentUpdateUrl
+    if (!targetUrl.isNullOrBlank()) {
+      try {
+        val viewIntent = Intent(Intent.ACTION_VIEW, Uri.parse(targetUrl)).apply {
+          addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        context.startActivity(viewIntent)
+      } catch (_: Throwable) {
+      }
+    }
   }
 
   private fun submitOverlayCommand() {
@@ -673,13 +751,13 @@ class FloatingOverlayController(private val context: Context) {
         MotionEvent.ACTION_MOVE -> {
           val dx = (event.rawX - touchStartRawX).roundToInt()
           val dy = (event.rawY - touchStartRawY).roundToInt()
-          if (!dragging && (abs(dx) > touchSlop || abs(dy) > touchSlop)) {
+          if (!dragging && (abs(dx) > tapThreshold || abs(dy) > tapThreshold)) {
             dragging = true
           }
           if (dragging) {
-            val dm = context.resources.displayMetrics
-            val maxW = (dm.widthPixels - dp(56)).coerceAtLeast(dp(60))
-            val maxH = (dm.heightPixels - dp(80)).coerceAtLeast(dp(80))
+            val (screenW, screenH) = currentScreenSize()
+            val maxW = (screenW - dp(54)).coerceAtLeast(dp(60))
+            val maxH = (screenH - dp(80)).coerceAtLeast(dp(80))
             val nx = (downX + dx).coerceIn(0, maxW)
             val ny = (downY + dy).coerceIn(dp(24), maxH)
             params.x = nx
@@ -723,9 +801,10 @@ class FloatingOverlayController(private val context: Context) {
         }
       }
       launch {
-        PythonRuntimeManager.updateTelegramUrl.collect { tgUrl ->
-          currentUpdateUrl = tgUrl
-          if (!tgUrl.isNullOrBlank()) {
+        PythonRuntimeManager.updateTelegramUrl.collect { updateUrl ->
+          currentUpdateUrl = updateUrl
+          if (!updateUrl.isNullOrBlank()) {
+            updateLinkText?.text = updateUrl
             updateBanner?.visibility = View.VISIBLE
             if (!isExpanded && isShowing) {
               expandToTerminal()

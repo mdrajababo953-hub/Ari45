@@ -2,6 +2,10 @@ package com.example.ui
 
 import android.Manifest
 import android.app.Activity
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import android.content.ContextWrapper
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
@@ -19,6 +23,7 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -32,6 +37,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.ime
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
@@ -48,15 +54,18 @@ import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.OpenInNew
 import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.ArrowDownward
+import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.ContentCopy
+import androidx.compose.material.icons.filled.Link
 import androidx.compose.material.icons.filled.PersonRemove
 import androidx.compose.material.icons.filled.PictureInPictureAlt
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.RocketLaunch
 import androidx.compose.material.icons.filled.Stop
-import androidx.compose.material.icons.filled.SystemUpdate
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
@@ -82,11 +91,14 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.drawscope.rotate
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
@@ -97,9 +109,13 @@ import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
@@ -129,7 +145,10 @@ fun PyRunnerScreen(
   val imeBottomPx = WindowInsets.ime.getBottom(LocalDensity.current)
 
   LaunchedEffect(Unit) {
-    IntegrityGuard.verifyOrExit(context, context as? Activity)
+    val act = context.findActivity()
+    IntegrityGuard.verifyOrExit(context, act)
+    kotlinx.coroutines.delay(650L)
+    IntegrityGuard.verifyOrExit(context, act)
   }
 
   val overlaySettingsLauncher =
@@ -148,7 +167,10 @@ fun PyRunnerScreen(
   DisposableEffect(lifecycleOwner) {
     val observer = LifecycleEventObserver { _, event ->
       when (event) {
-        Lifecycle.Event.ON_RESUME -> viewModel.refreshOverlayPermission()
+        Lifecycle.Event.ON_RESUME -> {
+          IntegrityGuard.verifyOrExit(context, context.findActivity())
+          viewModel.refreshOverlayPermission()
+        }
         Lifecycle.Event.ON_STOP -> viewModel.onAppMovedToBackground()
         else -> Unit
       }
@@ -214,63 +236,20 @@ fun PyRunnerScreen(
     end = Offset(glowPhase + 620f, 620f),
   )
 
-  state.updateTelegramUrl?.let { telegramUrl ->
-    AlertDialog(
-      onDismissRequest = viewModel::dismissUpdatePrompt,
-      containerColor = MaterialTheme.colorScheme.surface,
-      icon = {
-        Icon(
-          imageVector = Icons.Default.SystemUpdate,
-          contentDescription = null,
-          tint = SignalAmber,
-          modifier = Modifier.size(34.dp),
-        )
-      },
-      title = {
-        Text(
-          text = stringResource(R.string.update_title),
-          style = MaterialTheme.typography.titleMedium,
-          color = MaterialTheme.colorScheme.onSurface,
-        )
-      },
-      text = {
-        Text(
-          text = stringResource(R.string.update_message),
-          style = MaterialTheme.typography.bodyMedium,
-          color = MaterialTheme.colorScheme.onSurfaceVariant,
-        )
-      },
-      confirmButton = {
-        Button(
-          onClick = {
-            try {
-              val intent = Intent(Intent.ACTION_VIEW, Uri.parse(telegramUrl)).apply {
-                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-              }
-              context.startActivity(intent)
-            } catch (_: Exception) {
-            }
-          },
-          colors = ButtonDefaults.buttonColors(
-            containerColor = ElectricCyan,
-            contentColor = MaterialTheme.colorScheme.onPrimary,
-          ),
-          modifier = Modifier.testTag("join_telegram_button"),
-        ) {
-          Text(text = stringResource(R.string.update_join_telegram))
+  state.updateTelegramUrl?.let { updateUrl ->
+    PremiumUpdateDialog(
+      updateUrl = updateUrl,
+      neonEdgeBrush = neonEdgeBrush,
+      onOpenLink = {
+        try {
+          val intent = Intent(Intent.ACTION_VIEW, Uri.parse(updateUrl)).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+          }
+          context.startActivity(intent)
+        } catch (_: Exception) {
         }
       },
-      dismissButton = {
-        TextButton(
-          onClick = viewModel::dismissUpdatePrompt,
-          modifier = Modifier.testTag("dismiss_update_button"),
-        ) {
-          Text(
-            text = stringResource(R.string.update_close),
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-          )
-        }
-      },
+      onDismiss = viewModel::dismissUpdatePrompt,
     )
   }
 
@@ -292,7 +271,7 @@ fun PyRunnerScreen(
           .alpha(0.32f),
       )
 
-      Box(
+      BoxWithConstraints(
         modifier = Modifier
           .fillMaxSize()
           .background(
@@ -317,49 +296,175 @@ fun PyRunnerScreen(
               radius = 1100f,
             )
           )
-          .padding(innerPadding)
-          .padding(horizontal = 10.dp, vertical = 8.dp),
+          .padding(innerPadding),
       ) {
-      Column(
-        modifier = Modifier
-          .fillMaxSize()
-          .widthIn(max = 760.dp)
-          .align(Alignment.TopCenter),
-        verticalArrangement = Arrangement.spacedBy(8.dp),
-      ) {
-        CyberHeaderStrip(
-          state = state,
-          neonBrush = neonEdgeBrush,
-          onFloatingToggle = onFloatingButtonClick,
-        )
-
-        CyberTerminalStage(
-          lines = state.terminalLines,
-          status = state.runnerStatus,
-          neonBrush = neonEdgeBrush,
-          imeBottomPx = imeBottomPx,
-          onDeleteAccounts = viewModel::deleteAccounts,
+        Column(
           modifier = Modifier
-            .weight(1f)
-            .fillMaxWidth(),
-        )
+            .fillMaxSize()
+            .widthIn(max = 760.dp)
+            .align(Alignment.TopCenter)
+            .padding(horizontal = 10.dp, vertical = 8.dp),
+          verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+          CyberHeaderStrip(
+            state = state,
+            neonBrush = neonEdgeBrush,
+          )
 
-        NeonPillActionRow(
-          state = state,
-          onStart = startWithPermissions,
-          onStop = viewModel::stopSession,
-          onRestart = viewModel::restartSession,
-        )
+          CyberTerminalStage(
+            lines = state.terminalLines,
+            status = state.runnerStatus,
+            neonBrush = neonEdgeBrush,
+            imeBottomPx = imeBottomPx,
+            onDeleteAccounts = viewModel::deleteAccounts,
+            modifier = Modifier
+              .weight(1f)
+              .fillMaxWidth(),
+          )
 
-        CyberCommandDock(
-          value = state.commandInput,
-          isRunningOrInstalling = state.isRunningOrInstalling,
-          neonBrush = neonEdgeBrush,
-          onValueChange = viewModel::onCommandInputChange,
-          onSend = viewModel::sendCurrentCommand,
+          NeonPillActionRow(
+            state = state,
+            onStart = startWithPermissions,
+            onStop = viewModel::stopSession,
+            onRestart = viewModel::restartSession,
+          )
+
+          CyberCommandDock(
+            value = state.commandInput,
+            isRunningOrInstalling = state.isRunningOrInstalling,
+            neonBrush = neonEdgeBrush,
+            onValueChange = viewModel::onCommandInputChange,
+            onSend = viewModel::sendCurrentCommand,
+          )
+        }
+
+        OrbitingRgbFloatLauncher(
+          maxWidthPx = constraints.maxWidth,
+          maxHeightPx = constraints.maxHeight,
+          isOverlayVisible = state.isOverlayVisible,
+          hasOverlayPermission = state.hasOverlayPermission,
+          onClick = onFloatingButtonClick,
         )
       }
+    }
+  }
+}
+
+@Composable
+private fun OrbitingRgbFloatLauncher(
+  maxWidthPx: Int,
+  maxHeightPx: Int,
+  isOverlayVisible: Boolean,
+  hasOverlayPermission: Boolean,
+  onClick: () -> Unit,
+) {
+  val density = LocalDensity.current
+  val orbSize = 48.dp
+  val orbSizePx = with(density) { orbSize.roundToPx() }
+  val edgeMarginPx = with(density) { 4.dp.roundToPx() }
+
+  val orbitTransition = rememberInfiniteTransition(label = "inAppRgbOrbit")
+  val orbitProgress by orbitTransition.animateFloat(
+    initialValue = 0f,
+    targetValue = 1f,
+    animationSpec = infiniteRepeatable(
+      animation = tween(durationMillis = 52_000, easing = LinearEasing),
+      repeatMode = RepeatMode.Restart,
+    ),
+    label = "orbitProgress",
+  )
+  val rgbAngle by orbitTransition.animateFloat(
+    initialValue = 0f,
+    targetValue = 360f,
+    animationSpec = infiniteRepeatable(
+      animation = tween(durationMillis = 3_400, easing = LinearEasing),
+      repeatMode = RepeatMode.Restart,
+    ),
+    label = "rgbRingAngle",
+  )
+
+  val rgbSweep = remember {
+    Brush.sweepGradient(
+      colors = listOf(
+        Color(0xFFFF006E),
+        Color(0xFFFFBE0B),
+        Color(0xFF00F5D4),
+        Color(0xFF00BBF9),
+        Color(0xFF9B5DE5),
+        Color(0xFFFF006E),
+      ),
+    )
+  }
+
+  val iconTint = when {
+    isOverlayVisible -> NeonEmerald
+    hasOverlayPermission -> ElectricCyan
+    else -> SignalAmber
+  }
+
+  Surface(
+    onClick = onClick,
+    shape = CircleShape,
+    color = Color(0xEE080D1A),
+    shadowElevation = 10.dp,
+    modifier = Modifier
+      .offset {
+        val left = edgeMarginPx
+        val top = edgeMarginPx
+        val right = (maxWidthPx - orbSizePx - edgeMarginPx).coerceAtLeast(left)
+        val bottom = (maxHeightPx - orbSizePx - edgeMarginPx).coerceAtLeast(top)
+        val wSpan = (right - left).toFloat()
+        val hSpan = (bottom - top).toFloat()
+        val total = 2f * (wSpan + hSpan)
+        if (total <= 0f) {
+          IntOffset(left, top)
+        } else {
+          var d = orbitProgress * total
+          when {
+            d <= wSpan -> IntOffset((left + d).toInt(), top)
+            d <= wSpan + hSpan -> {
+              d -= wSpan
+              IntOffset(right, (top + d).toInt())
+            }
+            d <= 2f * wSpan + hSpan -> {
+              d -= (wSpan + hSpan)
+              IntOffset((right - d).toInt(), bottom)
+            }
+            else -> {
+              d -= (2f * wSpan + hSpan)
+              IntOffset(left, (bottom - d).toInt())
+            }
+          }
+        }
       }
+      .size(orbSize)
+      .drawBehind {
+        val radius = (size.minDimension / 2f) - 2.dp.toPx()
+        if (radius > 0f) {
+          rotate(degrees = rgbAngle, pivot = center) {
+            drawCircle(
+              brush = rgbSweep,
+              radius = radius,
+              style = Stroke(width = 6.dp.toPx()),
+              alpha = 0.34f,
+            )
+            drawCircle(
+              brush = rgbSweep,
+              radius = radius,
+              style = Stroke(width = 2.6.dp.toPx()),
+            )
+          }
+        }
+      }
+      .testTag("floating_toggle_button"),
+  ) {
+    Box(contentAlignment = Alignment.Center, modifier = Modifier.fillMaxSize()) {
+      Icon(
+        imageVector = Icons.Default.PictureInPictureAlt,
+        contentDescription = stringResource(R.string.cd_floating_toggle),
+        tint = iconTint,
+        modifier = Modifier.size(20.dp),
+      )
     }
   }
 }
@@ -368,7 +473,6 @@ fun PyRunnerScreen(
 private fun CyberHeaderStrip(
   state: PyRunnerUiState,
   neonBrush: Brush,
-  onFloatingToggle: () -> Unit,
 ) {
   val statusColor = when (state.runnerStatus) {
     RunnerStatus.IDLE -> ElectricCyan
@@ -405,7 +509,7 @@ private fun CyberHeaderStrip(
     Row(
       modifier = Modifier
         .fillMaxWidth()
-        .padding(start = 12.dp, end = 6.dp, top = 6.dp, bottom = 6.dp),
+        .padding(horizontal = 12.dp, vertical = 8.dp),
       verticalAlignment = Alignment.CenterVertically,
       horizontalArrangement = Arrangement.SpaceBetween,
     ) {
@@ -433,64 +537,37 @@ private fun CyberHeaderStrip(
           style = MaterialTheme.typography.titleMedium,
           color = MaterialTheme.colorScheme.onSurface,
         )
-        Spacer(modifier = Modifier.width(10.dp))
-        Surface(
-          color = statusColor.copy(alpha = 0.14f),
-          shape = RoundedCornerShape(999.dp),
-          border = BorderStroke(1.dp, statusColor.copy(alpha = 0.4f)),
-        ) {
-          Row(
-            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
-            verticalAlignment = Alignment.CenterVertically,
-          ) {
-            Box(
-              modifier = Modifier
-                .size(6.dp)
-                .alpha(dotAlpha)
-                .clip(CircleShape)
-                .background(statusColor),
-            )
-            Spacer(modifier = Modifier.width(5.dp))
-            Text(
-              text = if (state.elapsedSeconds > 0L && state.isRunningOrInstalling) {
-                "$statusLabel · ${formatDuration(state.elapsedSeconds)}"
-              } else {
-                statusLabel
-              },
-              style = MaterialTheme.typography.labelSmall,
-              color = statusColor,
-              maxLines = 1,
-              overflow = TextOverflow.Ellipsis,
-            )
-          }
-        }
       }
 
-      IconButton(
-        onClick = onFloatingToggle,
-        modifier = Modifier
-          .size(48.dp)
-          .testTag("floating_toggle_button"),
-        colors = IconButtonDefaults.iconButtonColors(
-          containerColor = if (state.isOverlayVisible) {
-            NeonEmerald.copy(alpha = 0.2f)
-          } else {
-            Color.Transparent
-          },
-          contentColor = if (state.isOverlayVisible) {
-            NeonEmerald
-          } else if (state.hasOverlayPermission) {
-            ElectricCyan
-          } else {
-            SignalAmber
-          },
-        ),
+      Surface(
+        color = statusColor.copy(alpha = 0.14f),
+        shape = RoundedCornerShape(999.dp),
+        border = BorderStroke(1.dp, statusColor.copy(alpha = 0.4f)),
       ) {
-        Icon(
-          imageVector = Icons.Default.PictureInPictureAlt,
-          contentDescription = stringResource(R.string.cd_floating_toggle),
-          modifier = Modifier.size(20.dp),
-        )
+        Row(
+          modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+          verticalAlignment = Alignment.CenterVertically,
+        ) {
+          Box(
+            modifier = Modifier
+              .size(6.dp)
+              .alpha(dotAlpha)
+              .clip(CircleShape)
+              .background(statusColor),
+          )
+          Spacer(modifier = Modifier.width(5.dp))
+          Text(
+            text = if (state.elapsedSeconds > 0L && state.isRunningOrInstalling) {
+              "$statusLabel · ${formatDuration(state.elapsedSeconds)}"
+            } else {
+              statusLabel
+            },
+            style = MaterialTheme.typography.labelSmall,
+            color = statusColor,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+          )
+        }
       }
     }
   }
@@ -837,6 +914,229 @@ private fun CyberCommandDock(
       }
     }
   }
+}
+
+@Composable
+private fun PremiumUpdateDialog(
+  updateUrl: String,
+  neonEdgeBrush: Brush,
+  onOpenLink: () -> Unit,
+  onDismiss: () -> Unit,
+) {
+  val context = LocalContext.current
+  var copied by remember(updateUrl) { mutableStateOf(false) }
+
+  Dialog(
+    onDismissRequest = onDismiss,
+    properties = DialogProperties(usePlatformDefaultWidth = false),
+  ) {
+    Surface(
+      shape = RoundedCornerShape(24.dp),
+      color = MaterialTheme.colorScheme.surface,
+      border = BorderStroke(1.8.dp, neonEdgeBrush),
+      tonalElevation = 12.dp,
+      shadowElevation = 24.dp,
+      modifier = Modifier
+        .fillMaxWidth()
+        .padding(horizontal = 20.dp)
+        .widthIn(max = 420.dp)
+        .testTag("premium_update_dialog"),
+    ) {
+      Box(
+        modifier = Modifier
+          .fillMaxWidth()
+          .background(
+            Brush.verticalGradient(
+              colors = listOf(
+                ElectricCyan.copy(alpha = 0.14f),
+                CyberViolet.copy(alpha = 0.08f),
+                Color.Transparent,
+              ),
+            ),
+          )
+          .padding(horizontal = 20.dp, vertical = 22.dp),
+      ) {
+        Column(
+          modifier = Modifier.fillMaxWidth(),
+          horizontalAlignment = Alignment.CenterHorizontally,
+        ) {
+          Box(
+            modifier = Modifier
+              .size(64.dp)
+              .clip(CircleShape)
+              .background(
+                Brush.linearGradient(
+                  colors = listOf(
+                    ElectricCyan.copy(alpha = 0.24f),
+                    NeonEmerald.copy(alpha = 0.22f),
+                  ),
+                ),
+              )
+              .border(1.5.dp, neonEdgeBrush, CircleShape),
+            contentAlignment = Alignment.Center,
+          ) {
+            Icon(
+              imageVector = Icons.Default.RocketLaunch,
+              contentDescription = null,
+              tint = ElectricCyan,
+              modifier = Modifier.size(30.dp),
+            )
+          }
+
+          Spacer(modifier = Modifier.height(12.dp))
+
+          Surface(
+            color = SignalAmber.copy(alpha = 0.16f),
+            shape = RoundedCornerShape(999.dp),
+            border = BorderStroke(1.dp, SignalAmber.copy(alpha = 0.45f)),
+          ) {
+            Text(
+              text = stringResource(R.string.update_badge),
+              style = MaterialTheme.typography.labelSmall,
+              color = SignalAmber,
+              modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp),
+            )
+          }
+
+          Spacer(modifier = Modifier.height(10.dp))
+
+          Text(
+            text = stringResource(R.string.update_title),
+            style = MaterialTheme.typography.titleLarge,
+            color = MaterialTheme.colorScheme.onSurface,
+            textAlign = TextAlign.Center,
+          )
+
+          Spacer(modifier = Modifier.height(8.dp))
+
+          Text(
+            text = stringResource(R.string.update_message),
+            style = MaterialTheme.typography.bodyMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            textAlign = TextAlign.Center,
+          )
+
+          Spacer(modifier = Modifier.height(16.dp))
+
+          Surface(
+            color = MaterialTheme.colorScheme.surfaceContainerLowest,
+            shape = RoundedCornerShape(14.dp),
+            border = BorderStroke(1.dp, ElectricCyan.copy(alpha = 0.35f)),
+            modifier = Modifier
+              .fillMaxWidth()
+              .clickable(onClick = onOpenLink),
+          ) {
+            Column(
+              modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp, vertical = 10.dp),
+            ) {
+              Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+              ) {
+                Icon(
+                  imageVector = Icons.Default.Link,
+                  contentDescription = null,
+                  tint = NeonEmerald,
+                  modifier = Modifier.size(15.dp),
+                )
+                Text(
+                  text = if (copied) {
+                    stringResource(R.string.update_link_copied)
+                  } else {
+                    stringResource(R.string.update_link_label)
+                  },
+                  style = MaterialTheme.typography.labelSmall,
+                  color = if (copied) NeonEmerald else ElectricCyan,
+                )
+              }
+
+              Spacer(modifier = Modifier.height(4.dp))
+
+              Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+              ) {
+                Text(
+                  text = updateUrl,
+                  fontFamily = JetBrainsMonoFamily,
+                  fontSize = 11.5.sp,
+                  color = MaterialTheme.colorScheme.onSurface,
+                  maxLines = 2,
+                  overflow = TextOverflow.Ellipsis,
+                  modifier = Modifier.weight(1f),
+                )
+                IconButton(
+                  onClick = {
+                    val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                    cm?.setPrimaryClip(ClipData.newPlainText("Update Link", updateUrl))
+                    copied = true
+                  },
+                  modifier = Modifier.size(40.dp),
+                ) {
+                  Icon(
+                    imageVector = if (copied) Icons.Default.Check else Icons.Default.ContentCopy,
+                    contentDescription = stringResource(R.string.cd_copy_link),
+                    tint = if (copied) NeonEmerald else ElectricCyan,
+                    modifier = Modifier.size(18.dp),
+                  )
+                }
+              }
+            }
+          }
+
+          Spacer(modifier = Modifier.height(18.dp))
+
+          Button(
+            onClick = onOpenLink,
+            shape = RoundedCornerShape(999.dp),
+            colors = ButtonDefaults.buttonColors(
+              containerColor = ElectricCyan,
+              contentColor = MaterialTheme.colorScheme.onPrimary,
+            ),
+            contentPadding = PaddingValues(vertical = 12.dp, horizontal = 16.dp),
+            modifier = Modifier
+              .fillMaxWidth()
+              .height(48.dp)
+              .testTag("join_telegram_button"),
+          ) {
+            Icon(
+              imageVector = Icons.AutoMirrored.Filled.OpenInNew,
+              contentDescription = null,
+              modifier = Modifier.size(18.dp),
+            )
+            Spacer(modifier = Modifier.width(8.dp))
+            Text(
+              text = stringResource(R.string.update_join_telegram),
+              style = MaterialTheme.typography.labelLarge,
+            )
+          }
+
+          Spacer(modifier = Modifier.height(6.dp))
+
+          TextButton(
+            onClick = onDismiss,
+            modifier = Modifier
+              .fillMaxWidth()
+              .testTag("dismiss_update_button"),
+          ) {
+            Text(
+              text = stringResource(R.string.update_close),
+              style = MaterialTheme.typography.labelMedium,
+              color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+          }
+        }
+      }
+    }
+  }
+}
+
+private tailrec fun Context.findActivity(): Activity? = when (this) {
+  is Activity -> this
+  is ContextWrapper -> baseContext.findActivity()
+  else -> null
 }
 
 private fun formatDuration(totalSeconds: Long): String {
