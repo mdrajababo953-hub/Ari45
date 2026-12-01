@@ -408,6 +408,7 @@ object PythonRuntimeManager {
     }
     val appCtx = context.applicationContext
     val bundle = RuntimeVault.resolveVerifiedBundle(
+      context = appCtx,
       appName = appCtx.applicationInfo.loadLabel(appCtx.packageManager).toString(),
       packageName = appCtx.packageName,
     )
@@ -437,8 +438,8 @@ object PythonRuntimeManager {
         workspace.absolutePath,
         extraPkgs.absolutePath,
         bundle.endpoints,
-        bundle.archiveName,
-        bundle.archiveSecret,
+        bundle.sealedName,
+        bundle.sealedSecret,
         extraArgs.toTypedArray(),
         token,
         callback,

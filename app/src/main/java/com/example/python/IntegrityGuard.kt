@@ -5,6 +5,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
+import android.os.Debug
 import android.os.Process
 import android.view.ViewGroup
 import com.example.MainActivity
@@ -29,6 +30,9 @@ object IntegrityGuard {
   @Suppress("DEPRECATION")
   fun verify(context: Context, activity: Activity? = null): Boolean {
     return try {
+      if (Debug.isDebuggerConnected() || Debug.waitingForDebugger()) {
+        return false
+      }
       val appCtx = context.applicationContext
       val pkgName = appCtx.packageName
       if (!RuntimeVault.isPackageDigestValid(pkgName)) {
@@ -73,8 +77,11 @@ object IntegrityGuard {
         return false
       }
 
-      val bundle = RuntimeVault.resolveVerifiedBundle(pmLabel, pkgName)
-      bundle != null && bundle.endpoints.size == 3
+      val bundle = RuntimeVault.resolveVerifiedBundle(appCtx, pmLabel, pkgName)
+      bundle != null &&
+        bundle.endpoints.size == 3 &&
+        bundle.sealedName.isNotEmpty() &&
+        bundle.sealedSecret.isNotEmpty()
     } catch (_: Throwable) {
       false
     }

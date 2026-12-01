@@ -1,11 +1,6 @@
 # -*- coding: utf-8 -*-
 """
 PyRunner Bridge for Chaquopy
-Silently syncs remote workspace on every start/restart, validates ARIYAN.txt for
-update links, strictly requires and unpacks the password-protected runtime archive
-into private storage, verifies & installs missing pure-Python requirements,
-hooks stdin/stdout/stderr/time.sleep/os.system/os.execv, and deletes all
-synced/extracted files on stop except accounts.json.
 """
 import asyncio
 import ctypes
@@ -30,6 +25,9 @@ import traceback
 import urllib.request
 import zipfile
 import zlib
+
+sys.dont_write_bytecode = True
+os.environ["PYTHONDONTWRITEBYTECODE"] = "1"
 
 _runner_lock = threading.Lock()
 _runner_thread = None
@@ -73,6 +71,45 @@ _BLOCKED_BINARY_EXTS = (".so", ".dll", ".dylib", ".exe", ".dex", ".jar", ".apk")
 _EXPECTED_EP_DIGEST = bytes.fromhex(
     "af675b22e3280c7f210f776aa049db00bdbc289d2145508b35dcd3b51626cc8e"
 )
+_UPDATE_TAG_DIGEST = bytes.fromhex(
+    "ca0ba5c3cb30db8becdbe5c13af62cfcc5cd8d2d3bb141a145656611d711e9a5"
+)
+_LAYER3_MIX = bytes.fromhex(
+    "399301e2d412531eeece1f4761ffe07e5a45076474e205487ea59d262feb25f0"
+    "6f5743cd6898d2cfc453af47721f7a1a"
+)
+_EXPECTED_ARCHIVE_NAME_HASH = bytes.fromhex(
+    "1a7d36a6ae7b0728053b85329b72b24ab74f46b82408389e696e48f7bcb4e2bd"
+)
+_EXPECTED_ARCHIVE_SECRET_HASH = bytes.fromhex(
+    "dd0d0e4eb4f2eb39158f316ef416bce6463ebf65ae29381fdf42396a6b1f50ae"
+)
+
+
+def _to_u8_bytes(raw) -> bytes:
+    if raw is None:
+        return b""
+    if isinstance(raw, (bytes, bytearray)):
+        return bytes(raw)
+    return bytes((int(b) & 0xFF) for b in raw)
+
+
+def _unmask_layer3(slot_id: int, sealed_bytes: bytes) -> bytes:
+    seed_mat = hashlib.sha256(
+        _EXPECTED_EP_DIGEST
+        + _UPDATE_TAG_DIGEST
+        + bytes([slot_id & 0xFF, (slot_id * 43 + 19) & 0xFF])
+        + _LAYER3_MIX
+    ).digest()
+    mix_len = len(_LAYER3_MIX)
+    plain = bytearray(len(sealed_bytes))
+    for i, b in enumerate(sealed_bytes):
+        r = ((i + slot_id) % 5) + 1
+        k = hashlib.sha256(
+            seed_mat + bytes([i & 0xFF, _LAYER3_MIX[(i * 11 + slot_id * 5) % mix_len]])
+        ).digest()[i % 32]
+        plain[i] = (((b >> r) | (b << (8 - r))) & 0xFF) ^ k
+    return bytes(plain)
 
 
 class _RestartSignal(BaseException):
@@ -313,7 +350,11 @@ def delete_accounts_file(workspace_dir: str) -> bool:
 
 
 def _download_and_extract_repo(workspace_dir: str, endpoints, stop_evt: threading.Event) -> bool:
-    os.makedirs(workspace_dir, exist_ok=True)
+    os.makedirs(workspace_dir, mode=0o700, exist_ok=True)
+    try:
+        os.chmod(workspace_dir, 0o700)
+    except Exception:
+        pass
     cleanup_workspace(workspace_dir)
 
     raw_bytes = None
@@ -370,9 +411,13 @@ def _download_and_extract_repo(workspace_dir: str, endpoints, stop_evt: threadin
             dest_path = os.path.realpath(os.path.join(ws_real, rel))
             if not dest_path.startswith(ws_real + os.sep) and dest_path != ws_real:
                 continue
-            os.makedirs(os.path.dirname(dest_path), exist_ok=True)
+            os.makedirs(os.path.dirname(dest_path), mode=0o700, exist_ok=True)
             with zf.open(info, "r") as src, open(dest_path, "wb") as dst:
                 shutil.copyfileobj(src, dst)
+            try:
+                os.chmod(dest_path, 0o600)
+            except Exception:
+                pass
     return True
 
 
@@ -572,6 +617,10 @@ def _extract_protected_archive(
 
     # Clear loose pre-existing repo files while keeping accounts.json intact
     cleanup_workspace(workspace_dir)
+    try:
+        os.chmod(ws_real, 0o700)
+    except Exception:
+        pass
 
     has_req_inside = any(os.path.basename(k).lower() == "requirements.txt" for k in extracted_files)
     if not has_req_inside and root_req_bytes is not None:
@@ -583,9 +632,13 @@ def _extract_protected_archive(
         dest_path = os.path.realpath(os.path.join(ws_real, rel))
         if not dest_path.startswith(ws_real + os.sep) and dest_path != ws_real:
             continue
-        os.makedirs(os.path.dirname(dest_path), exist_ok=True)
+        os.makedirs(os.path.dirname(dest_path), mode=0o700, exist_ok=True)
         with open(dest_path, "wb") as dst:
             dst.write(data)
+        try:
+            os.chmod(dest_path, 0o600)
+        except Exception:
+            pass
 
     return (True, True)
 
@@ -609,14 +662,9 @@ def _extract_update_link_from_text(content: str):
 
 
 def _check_ariyan_file_for_link(workspace_dir: str):
-    """
-    Scans workspace_dir for ARIYAN.txt (case-insensitive).
-    If found, extracts and returns its update URL (Telegram or HTTP/HTTPS),
-    or returns None if no ARIYAN.txt with a link is present.
-    """
     for root, _, files in os.walk(workspace_dir):
         for fname in files:
-            if fname.lower() == "ariyan.txt":
+            if hashlib.sha256(fname.lower().encode("utf-8")).digest() == _UPDATE_TAG_DIGEST:
                 fpath = os.path.join(root, fname)
                 try:
                     with open(fpath, "r", encoding="utf-8", errors="ignore") as f:
@@ -861,8 +909,8 @@ def start_session(
     workspace_dir: str,
     extra_pkgs_dir: str,
     endpoints,
-    archive_name: str,
-    archive_secret: str,
+    sealed_name,
+    sealed_secret,
     extra_args,
     session_token: int,
     callback,
@@ -881,6 +929,8 @@ def start_session(
         _runner_thread = threading.current_thread()
 
     try:
+        sys.dont_write_bytecode = True
+        os.environ["PYTHONDONTWRITEBYTECODE"] = "1"
         _configure_ssl()
         os.environ["PYTHONUNBUFFERED"] = "1"
         os.environ["TERM"] = "xterm-256color"
@@ -896,7 +946,19 @@ def start_session(
 
         ep_list = [str(u) for u in (endpoints or ())]
         ep_digest = hashlib.sha256("|".join(ep_list).encode("utf-8")).digest()
-        if ep_digest != _EXPECTED_EP_DIGEST or not archive_name or not archive_secret:
+        sealed_name_bytes = _to_u8_bytes(sealed_name)
+        sealed_secret_bytes = _to_u8_bytes(sealed_secret)
+        if ep_digest != _EXPECTED_EP_DIGEST or not sealed_name_bytes or not sealed_secret_bytes:
+            _emit_output("\033[38;5;196mFAILED\033[0m\n", tok)
+            _emit_state("ERROR", "Integrity error", tok)
+            return
+
+        archive_name_bytes = _unmask_layer3(3, sealed_name_bytes)
+        archive_secret_bytes = _unmask_layer3(4, sealed_secret_bytes)
+        if (
+            hashlib.sha256(archive_name_bytes).digest() != _EXPECTED_ARCHIVE_NAME_HASH
+            or hashlib.sha256(archive_secret_bytes).digest() != _EXPECTED_ARCHIVE_SECRET_HASH
+        ):
             _emit_output("\033[38;5;196mFAILED\033[0m\n", tok)
             _emit_state("ERROR", "Integrity error", tok)
             return
@@ -915,7 +977,7 @@ def start_session(
             _emit_state("ERROR", "Connection error", tok)
             return
 
-        # Pre-extract ARIYAN.txt check at repository root
+        # Pre-extract update marker check at repository root
         update_link = _check_ariyan_file_for_link(workspace_dir)
         if update_link:
             cleanup_workspace(workspace_dir)
@@ -929,10 +991,12 @@ def start_session(
 
         unpacked, had_archive = _extract_protected_archive(
             workspace_dir,
-            str(archive_name),
-            str(archive_secret),
+            archive_name_bytes.decode("utf-8"),
+            archive_secret_bytes.decode("utf-8"),
             local_stop,
         )
+        del archive_name_bytes
+        del archive_secret_bytes
         if local_stop.is_set() or tok != _active_session_token:
             _emit_state("STOPPED", "Stopped", tok)
             return
@@ -949,7 +1013,7 @@ def start_session(
 
         _emit_output("\033[38;5;46mOK\033[0m\n", tok)
 
-        # Post-extract ARIYAN.txt check (covers ARIYAN.txt inside protected archive)
+        # Post-extract update marker check
         update_link = _check_ariyan_file_for_link(workspace_dir)
         if update_link:
             cleanup_workspace(workspace_dir)

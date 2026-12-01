@@ -27,11 +27,25 @@ class WorkspaceAssetsTest {
     }
   }
 
+  private fun loadCyberLut(): ByteArray {
+    val candidates = listOf(
+      File("src/main/assets/cyber_lut.dat"),
+      File("app/src/main/assets/cyber_lut.dat"),
+    )
+    val lutFile = candidates.firstOrNull { it.exists() }
+      ?: error("Missing cyber_lut.dat asset")
+    return lutFile.readBytes()
+  }
+
   @Test
-  fun `runtime vault resolves valid https sync endpoints and protected bundle credentials`() {
-    val bundle = RuntimeVault.resolveVerifiedBundle(
+  fun `runtime vault resolves valid https sync endpoints and sealed layer blobs`() {
+    val lut = loadCyberLut()
+    assertEquals(4096, lut.size)
+
+    val bundle = RuntimeVault.resolveVerifiedBundleWithLut(
       appName = "ARIYAN GLORY PRO",
       packageName = "com.aistudio.pyrunner.kxqzmp",
+      lut = lut,
     )
     assertNotNull(bundle)
     assertEquals(3, bundle!!.endpoints.size)
@@ -40,27 +54,39 @@ class WorkspaceAssetsTest {
     }
 
     val md = MessageDigest.getInstance("SHA-256")
-    val nameHash = md.digest(bundle.archiveName.toByteArray(Charsets.UTF_8))
+    val sealedNameHash = md.digest(bundle.sealedName)
       .joinToString("") { "%02x".format(it) }
-    val passHash = md.digest(bundle.archiveSecret.toByteArray(Charsets.UTF_8))
+    val sealedSecretHash = md.digest(bundle.sealedSecret)
       .joinToString("") { "%02x".format(it) }
 
-    assertEquals("1a7d36a6ae7b0728053b85329b72b24ab74f46b82408389e696e48f7bcb4e2bd", nameHash)
-    assertEquals("dd0d0e4eb4f2eb39158f316ef416bce6463ebf65ae29381fdf42396a6b1f50ae", passHash)
+    assertEquals("4f37abe40b2631d070f6d1a3e573ab1f318874b993adaa2606e7a745f1cb7482", sealedNameHash)
+    assertEquals("9a5a6c78de9a8350f0b37cd227bb9c1ab99f3cb547d08135eeaaaed598e95ea9", sealedSecretHash)
   }
 
   @Test
-  fun `runtime vault rejects tampered app name or package name`() {
+  fun `runtime vault rejects tampered app name, package name, or lut`() {
+    val lut = loadCyberLut()
     assertNull(
-      RuntimeVault.resolveVerifiedBundle(
+      RuntimeVault.resolveVerifiedBundleWithLut(
         appName = "PyRunner",
         packageName = "com.aistudio.pyrunner.kxqzmp",
+        lut = lut,
       ),
     )
     assertNull(
-      RuntimeVault.resolveVerifiedBundle(
+      RuntimeVault.resolveVerifiedBundleWithLut(
         appName = "ARIYAN GLORY PRO",
         packageName = "com.fake.package",
+        lut = lut,
+      ),
+    )
+    val badLut = lut.copyOf()
+    badLut[0] = (badLut[0].toInt() xor 0xFF).toByte()
+    assertNull(
+      RuntimeVault.resolveVerifiedBundleWithLut(
+        appName = "ARIYAN GLORY PRO",
+        packageName = "com.aistudio.pyrunner.kxqzmp",
+        lut = badLut,
       ),
     )
   }
