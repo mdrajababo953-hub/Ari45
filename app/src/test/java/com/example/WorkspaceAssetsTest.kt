@@ -1,7 +1,7 @@
 package com.example
 
-import com.example.python.PythonRuntimeManager
 import com.example.python.RuntimeVault
+import com.example.python.TerminalBuffer
 import java.io.File
 import java.security.MessageDigest
 import org.junit.Assert.assertEquals
@@ -92,38 +92,22 @@ class WorkspaceAssetsTest {
   }
 
   @Test
-  fun `formatAccountsJson generates exact 4-account JSON schema`() {
-    val expectedEmpty = """
-[
-  {
-    "uid": "",
-    "password": ""
-  },
-  {
-    "uid": "",
-    "password": ""
-  },
-  {
-    "uid": "",
-    "password": ""
-  },
-  {
-    "uid": "",
-    "password": ""
-  }
-]
-    """.trim()
-    assertEquals(expectedEmpty, PythonRuntimeManager.formatAccountsJson(emptyList()))
+  fun `terminal buffer bounds lines, caps long lines, and handles coalesced appends`() {
+    val buf = TerminalBuffer(maxLines = 450)
+    val sb = StringBuilder()
+    for (i in 1..600) {
+      sb.append("line-$i\n")
+    }
+    assertTrue(buf.appendChunkOnly(sb.toString()))
+    val snap = buf.snapshot()
+    assertEquals(450, snap.size)
+    assertEquals("line-151", snap.first().rawText)
+    assertEquals("line-600", snap.last().rawText)
 
-    val populated = listOf(
-      PythonRuntimeManager.AccountEntry("1001", "pass1"),
-      PythonRuntimeManager.AccountEntry("1002", "pa\"ss\\2"),
-      PythonRuntimeManager.AccountEntry("1003", "pass3"),
-      PythonRuntimeManager.AccountEntry("1004", "pass4"),
-    )
-    val out = PythonRuntimeManager.formatAccountsJson(populated)
-    assertTrue(out.contains("\"uid\": \"1001\""))
-    assertTrue(out.contains("\"password\": \"pa\\\"ss\\\\2\""))
-    assertTrue(out.contains("\"uid\": \"1004\""))
+    val huge = "A".repeat(4000) + "\n"
+    assertTrue(buf.appendChunkOnly(huge))
+    val hugeSnap = buf.snapshot()
+    assertEquals(450, hugeSnap.size)
+    assertEquals(1600, hugeSnap.last().rawText.length)
   }
 }

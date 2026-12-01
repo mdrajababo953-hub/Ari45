@@ -45,7 +45,9 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 class FloatingOverlayController(private val context: Context) {
 
@@ -815,22 +817,27 @@ class FloatingOverlayController(private val context: Context) {
         }
       }
       launch {
-        PythonRuntimeManager.terminalLines.collect { lines ->
-          val tv = terminalText ?: return@collect
-          val scroll = terminalScroll ?: return@collect
-          val recent = if (lines.size > 120) lines.takeLast(120) else lines
-          val combined = SpannableStringBuilder()
-          recent.forEachIndexed { idx, line ->
-            combined.append(AnsiParser.parseToSpannable(line.rawText))
-            if (idx < recent.lastIndex) {
-              combined.append('\n')
+        PythonRuntimeManager.terminalLines.collectLatest { lines ->
+          val tv = terminalText ?: return@collectLatest
+          val scroll = terminalScroll ?: return@collectLatest
+          val recent = if (lines.size > 80) lines.takeLast(80) else lines
+          val combined = withContext(Dispatchers.Default) {
+            val ssb = SpannableStringBuilder()
+            recent.forEachIndexed { idx, line ->
+              ssb.append(AnsiParser.parseToSpannable(line.rawText))
+              if (idx < recent.lastIndex) {
+                ssb.append('\n')
+              }
+            }
+            ssb
+          }
+          if (terminalText === tv) {
+            tv.text = combined
+            if (isExpanded) {
+              scroll.post { scroll.fullScroll(View.FOCUS_DOWN) }
             }
           }
-          tv.text = combined
-          if (isExpanded) {
-            scroll.post { scroll.fullScroll(View.FOCUS_DOWN) }
-          }
-          delay(60L)
+          delay(90L)
         }
       }
     }

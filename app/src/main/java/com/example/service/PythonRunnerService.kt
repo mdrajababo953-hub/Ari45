@@ -8,6 +8,7 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.Handler
 import android.os.IBinder
@@ -37,6 +38,7 @@ class PythonRunnerService : Service() {
   }
 
   private var wakeLock: PowerManager.WakeLock? = null
+  private var wifiLock: WifiManager.WifiLock? = null
   private var overlayController: FloatingOverlayController? = null
   private val controlExecutor = Executors.newSingleThreadExecutor()
   private val mainHandler = Handler(Looper.getMainLooper())
@@ -254,12 +256,32 @@ class PythonRunnerService : Service() {
     }
   }
 
+  @Suppress("DEPRECATION")
   private fun acquireWakeLock() {
-    if (wakeLock?.isHeld == true) return
-    val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
-    wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "PyRunner::ScriptWakeLock").apply {
-      setReferenceCounted(false)
-      acquire(12 * 60 * 60 * 1000L)
+    try {
+      if (wakeLock?.isHeld != true) {
+        val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+        wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "PyRunner::ScriptWakeLock").apply {
+          setReferenceCounted(false)
+          acquire(12 * 60 * 60 * 1000L)
+        }
+      }
+    } catch (_: Exception) {
+    }
+    try {
+      if (wifiLock?.isHeld != true) {
+        val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+        val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+          WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+        } else {
+          WifiManager.WIFI_MODE_FULL_HIGH_PERF
+        }
+        wifiLock = wm?.createWifiLock(mode, "PyRunner::WifiLock")?.apply {
+          setReferenceCounted(false)
+          acquire()
+        }
+      }
+    } catch (_: Exception) {
     }
   }
 
@@ -271,6 +293,13 @@ class PythonRunnerService : Service() {
     } catch (_: Exception) {
     }
     wakeLock = null
+    try {
+      if (wifiLock?.isHeld == true) {
+        wifiLock?.release()
+      }
+    } catch (_: Exception) {
+    }
+    wifiLock = null
   }
 
   override fun onDestroy() {

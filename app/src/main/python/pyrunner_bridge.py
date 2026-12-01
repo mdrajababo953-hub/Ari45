@@ -16,6 +16,7 @@ import re
 import runpy
 import shlex
 import shutil
+import signal
 import socket
 import ssl
 import struct
@@ -47,6 +48,13 @@ _orig_os_popen = getattr(os, "popen", None)
 _orig_os_fork = getattr(os, "fork", None)
 _orig_time_sleep = time.sleep
 _orig_socket_timeout = socket.getdefaulttimeout()
+_orig_socket_getaddrinfo = socket.getaddrinfo
+_orig_urllib_urlopen = urllib.request.urlopen
+_orig_signal_fn = signal.signal
+_fallback_signal_handlers = {}
+_orig_requests_session_cls = None
+_orig_requests_session_request = None
+_global_timeout_sentinel = getattr(socket, "_GLOBAL_DEFAULT_TIMEOUT", object())
 _orig_sp_popen = subprocess.Popen
 _orig_sp_run = subprocess.run
 _orig_sp_call = subprocess.call
@@ -183,16 +191,45 @@ class _QueueStdin(io.TextIOBase):
         return self.readline(size)
 
 
+class _CallbackBuffer(io.RawIOBase):
+    def __init__(self, writer):
+        super().__init__()
+        self._writer = writer
+
+    def writable(self):
+        return True
+
+    def write(self, b):
+        if b is None:
+            return 0
+        mv = memoryview(b)
+        text = bytes(mv).decode("utf-8", errors="replace")
+        self._writer.write(text)
+        return len(mv)
+
+    def flush(self):
+        pass
+
+
 class _CallbackWriter(io.TextIOBase):
     def __init__(self, emit_fn, token: int):
         super().__init__()
         self._emit_fn = emit_fn
         self._token = token
         self._lock = threading.Lock()
+        self._buffer = _CallbackBuffer(self)
 
     @property
     def encoding(self):
         return "utf-8"
+
+    @property
+    def errors(self):
+        return "replace"
+
+    @property
+    def buffer(self):
+        return self._buffer
 
     def isatty(self):
         return True
@@ -213,6 +250,13 @@ class _CallbackWriter(io.TextIOBase):
             except Exception:
                 pass
         return len(s)
+
+    def writelines(self, lines):
+        if not lines:
+            return
+        chunk = "".join(line if isinstance(line, str) else str(line) for line in lines)
+        if chunk:
+            self.write(chunk)
 
     def flush(self):
         pass
@@ -988,6 +1032,7 @@ def _run_emulated_command(
             pkg_name = _normalize_pkg_name(pkg_arg)
             if pkg_name and extra_pkgs_dir:
                 _install_pure_wheel(pkg_name, extra_pkgs_dir, visited)
+        _install_requests_timeout_hook()
         return 0, "", ""
 
     return 0, "", ""
@@ -1159,6 +1204,25 @@ def _install_process_hooks(
         _posix_sp_mod.fork_exec = _blocked_posix_fork_exec
 
 
+def _install_requests_timeout_hook():
+    global _orig_requests_session_cls, _orig_requests_session_request
+    try:
+        import requests.sessions as _req_sessions
+        if _orig_requests_session_request is None:
+            _orig_requests_session_cls = _req_sessions.Session
+            _orig_requests_session_request = _req_sessions.Session.request
+        base_request = _orig_requests_session_request
+
+        def _hooked_session_request(self, method, url, *args, **kwargs):
+            if kwargs.get("timeout", None) is None:
+                kwargs["timeout"] = (12.0, 25.0)
+            return base_request(self, method, url, *args, **kwargs)
+
+        _req_sessions.Session.request = _hooked_session_request
+    except Exception:
+        pass
+
+
 def _install_io_hooks(stdin_q: queue.Queue, stop_evt: threading.Event, token: int):
     stdout_writer = _CallbackWriter(_emit_output, token)
     stderr_writer = _CallbackWriter(_emit_output, token)
@@ -1169,10 +1233,35 @@ def _install_io_hooks(stdin_q: queue.Queue, stop_evt: threading.Event, token: in
     sys.stdin = stdin_reader
 
     try:
-        if socket.getdefaulttimeout() is None:
-            socket.setdefaulttimeout(8.0)
+        socket.setdefaulttimeout(25.0)
     except Exception:
         pass
+
+    def _hooked_getaddrinfo(host, port, family=0, type=0, proto=0, flags=0):
+        res = _orig_socket_getaddrinfo(host, port, family, type, proto, flags)
+        if family == 0 and res and len(res) > 1:
+            v4 = [item for item in res if item[0] == socket.AF_INET]
+            if v4 and len(v4) < len(res):
+                other = [item for item in res if item[0] != socket.AF_INET]
+                return v4 + other
+        return res
+
+    def _hooked_urlopen(url, data=None, timeout=_global_timeout_sentinel, *args, **kwargs):
+        if timeout is None or timeout is _global_timeout_sentinel:
+            timeout = 25.0
+        return _orig_urllib_urlopen(url, data=data, timeout=timeout, *args, **kwargs)
+
+    def _hooked_signal(signalnum, handler):
+        if threading.current_thread() is not threading.main_thread():
+            prev = _fallback_signal_handlers.get(signalnum, signal.SIG_DFL)
+            _fallback_signal_handlers[signalnum] = handler
+            return prev
+        return _orig_signal_fn(signalnum, handler)
+
+    socket.getaddrinfo = _hooked_getaddrinfo
+    urllib.request.urlopen = _hooked_urlopen
+    signal.signal = _hooked_signal
+    _install_requests_timeout_hook()
 
 
 def _restore_io_hooks():
@@ -1197,6 +1286,15 @@ def _restore_io_hooks():
         subprocess.getstatusoutput = _orig_sp_getstatusoutput
     if _posix_sp_mod is not None and _orig_posix_fork_exec is not None:
         _posix_sp_mod.fork_exec = _orig_posix_fork_exec
+    socket.getaddrinfo = _orig_socket_getaddrinfo
+    urllib.request.urlopen = _orig_urllib_urlopen
+    signal.signal = _orig_signal_fn
+    _fallback_signal_handlers.clear()
+    if _orig_requests_session_cls is not None and _orig_requests_session_request is not None:
+        try:
+            _orig_requests_session_cls.request = _orig_requests_session_request
+        except Exception:
+            pass
     try:
         socket.setdefaulttimeout(_orig_socket_timeout)
     except Exception:
@@ -1343,6 +1441,13 @@ def start_session(
                 if item:
                     current_args.append(str(item))
 
+        session_loop = None
+        try:
+            session_loop = asyncio.new_event_loop()
+            asyncio.set_event_loop(session_loop)
+        except Exception:
+            session_loop = None
+
         _install_io_hooks(local_stdin, local_stop, tok)
         _emit_state("RUNNING", "Running", tok)
         _emit_output("\033[38;5;46m[*] OK\033[0m\n\n", tok)
@@ -1381,6 +1486,12 @@ def start_session(
                 _emit_state("ERROR", str(exc) or "Runtime error", tok)
                 break
     finally:
+        try:
+            asyncio.set_event_loop(None)
+            if "session_loop" in locals() and session_loop is not None and not session_loop.is_closed():
+                session_loop.close()
+        except Exception:
+            pass
         with _runner_lock:
             is_owner = (_active_session_token == tok)
             if is_owner:

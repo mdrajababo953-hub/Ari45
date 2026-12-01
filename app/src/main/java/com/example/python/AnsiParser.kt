@@ -161,7 +161,7 @@ object AnsiParser {
   }
 }
 
-class TerminalBuffer(private val maxLines: Int = 800) {
+class TerminalBuffer(private val maxLines: Int = 450) {
   private val lines = ArrayList<TerminalLine>(256)
   private var nextId = 1L
   private val currentLineBuilder = StringBuilder()
@@ -173,8 +173,8 @@ class TerminalBuffer(private val maxLines: Int = 800) {
   }
 
   @Synchronized
-  fun appendChunk(chunk: String): List<TerminalLine> {
-    if (chunk.isEmpty()) return snapshot()
+  fun appendChunkOnly(chunk: String): Boolean {
+    if (chunk.isEmpty()) return false
 
     var working = chunk
     val clearIdx = max(working.lastIndexOf("\u001B[2J"), working.lastIndexOf("\u001B[H\u001B[2J"))
@@ -199,11 +199,20 @@ class TerminalBuffer(private val maxLines: Int = 800) {
           }
         }
         '\n' -> commitCurrentLine()
-        else -> currentLineBuilder.append(ch)
+        else -> {
+          if (currentLineBuilder.length < MAX_LINE_CHARS) {
+            currentLineBuilder.append(ch)
+          }
+        }
       }
       idx++
     }
+    return true
+  }
 
+  @Synchronized
+  fun appendChunk(chunk: String): List<TerminalLine> {
+    if (!appendChunkOnly(chunk)) return snapshot()
     return snapshot()
   }
 
@@ -233,5 +242,9 @@ class TerminalBuffer(private val maxLines: Int = 800) {
       )
     )
     return result
+  }
+
+  companion object {
+    private const val MAX_LINE_CHARS = 1600
   }
 }
