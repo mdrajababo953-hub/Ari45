@@ -14,10 +14,12 @@ import os
 import queue
 import re
 import runpy
+import shlex
 import shutil
 import socket
 import ssl
 import struct
+import subprocess
 import sys
 import threading
 import time
@@ -41,8 +43,23 @@ _orig_stdout = sys.stdout
 _orig_stderr = sys.stderr
 _orig_os_system = os.system
 _orig_os_execv = os.execv
+_orig_os_popen = getattr(os, "popen", None)
+_orig_os_fork = getattr(os, "fork", None)
 _orig_time_sleep = time.sleep
 _orig_socket_timeout = socket.getdefaulttimeout()
+_orig_sp_popen = subprocess.Popen
+_orig_sp_run = subprocess.run
+_orig_sp_call = subprocess.call
+_orig_sp_check_call = subprocess.check_call
+_orig_sp_check_output = subprocess.check_output
+_orig_sp_getoutput = getattr(subprocess, "getoutput", None)
+_orig_sp_getstatusoutput = getattr(subprocess, "getstatusoutput", None)
+try:
+    import _posixsubprocess as _posix_sp_mod
+    _orig_posix_fork_exec = getattr(_posix_sp_mod, "fork_exec", None)
+except Exception:
+    _posix_sp_mod = None
+    _orig_posix_fork_exec = None
 
 _TELEGRAM_PATTERN = re.compile(
     r'(?:https?://(?:t\.me|telegram\.me|telegram\.dog)/[^\s"\'<>]+|tg://[^\s"\'<>]+|\bt\.me/[^\s"\'<>]+)',
@@ -844,21 +861,149 @@ def _find_entry_script(workspace_dir: str):
     return None
 
 
-def _install_io_hooks(stdin_q: queue.Queue, stop_evt: threading.Event, token: int):
-    stdout_writer = _CallbackWriter(_emit_output, token)
-    stderr_writer = _CallbackWriter(_emit_output, token)
-    stdin_reader = _QueueStdin(stdin_q, stop_evt, token)
+def _parse_cmd_tokens(cmd_args):
+    if isinstance(cmd_args, (list, tuple)):
+        tokens = [str(x) for x in cmd_args if x is not None]
+    else:
+        raw = str(cmd_args or "").strip()
+        if not raw:
+            return []
+        try:
+            tokens = shlex.split(raw)
+        except Exception:
+            tokens = raw.split()
+    if (
+        len(tokens) >= 3
+        and os.path.basename(tokens[0]).lower() in ("sh", "bash", "ash", "dash")
+        and tokens[1] in ("-c", "-lc")
+    ):
+        try:
+            tokens = shlex.split(tokens[2])
+        except Exception:
+            tokens = tokens[2].split()
+    return tokens
 
-    sys.stdout = stdout_writer
-    sys.stderr = stderr_writer
-    sys.stdin = stdin_reader
 
-    def _hooked_system(cmd: str) -> int:
-        c = (cmd or "").strip().lower()
-        if c in ("clear", "cls"):
+def _run_emulated_command(
+    cmd_args,
+    workspace_dir: str,
+    extra_pkgs_dir: str,
+    stop_evt: threading.Event,
+    token: int,
+    capture: bool,
+):
+    if isinstance(cmd_args, str) and ("&&" in cmd_args or ";" in cmd_args):
+        parts = [p.strip() for p in re.split(r"\s*(?:&&|;)\s*", cmd_args) if p.strip()]
+        if len(parts) > 1:
+            outs = []
+            last_rc = 0
+            for part in parts:
+                rc, out, _ = _run_emulated_command(
+                    part, workspace_dir, extra_pkgs_dir, stop_evt, token, capture
+                )
+                last_rc = rc
+                if out:
+                    outs.append(out)
+                if rc != 0:
+                    break
+            return last_rc, "".join(outs), ""
+
+    tokens = _parse_cmd_tokens(cmd_args)
+    if not tokens:
+        return 0, "", ""
+
+    exe = os.path.basename(tokens[0]).lower()
+    args = tokens[1:]
+
+    if exe in ("clear", "cls"):
+        if not capture:
             _emit_output("\x1b[2J\x1b[H", token)
-            return 0
-        return 0
+        return 0, "", ""
+
+    if exe == "pwd":
+        out = os.getcwd() + "\n"
+        if not capture:
+            _emit_output(out, token)
+        return 0, out, ""
+
+    if exe == "whoami":
+        out = "user\n"
+        if not capture:
+            _emit_output(out, token)
+        return 0, out, ""
+
+    if exe == "id":
+        out = "uid=10000(user) gid=10000(user)\n"
+        if not capture:
+            _emit_output(out, token)
+        return 0, out, ""
+
+    if exe == "uname":
+        u = os.uname()
+        if "-a" in args:
+            out = f"{u.sysname} {u.nodename} {u.release} {u.version} {u.machine}\n"
+        elif "-m" in args:
+            out = f"{u.machine}\n"
+        elif "-r" in args:
+            out = f"{u.release}\n"
+        else:
+            out = f"{u.sysname}\n"
+        if not capture:
+            _emit_output(out, token)
+        return 0, out, ""
+
+    if exe == "echo":
+        newline = True
+        if args and args[0] == "-n":
+            newline = False
+            args = args[1:]
+        out = " ".join(args) + ("\n" if newline else "")
+        if not capture:
+            _emit_output(out, token)
+        return 0, out, ""
+
+    if exe == "sleep" and args:
+        try:
+            time.sleep(float(args[0]))
+        except KeyboardInterrupt:
+            raise
+        except Exception:
+            pass
+        return 0, "", ""
+
+    is_pip = exe in ("pip", "pip3")
+    if (
+        exe in ("python", "python3")
+        or exe == os.path.basename(sys.executable or "").lower()
+    ):
+        if len(args) >= 2 and args[0] == "-m" and args[1] in ("pip", "pip3"):
+            is_pip = True
+            args = args[2:]
+
+    if is_pip and args and args[0] == "install":
+        visited = set()
+        for pkg_arg in args[1:]:
+            if pkg_arg.startswith("-"):
+                continue
+            pkg_name = _normalize_pkg_name(pkg_arg)
+            if pkg_name and extra_pkgs_dir:
+                _install_pure_wheel(pkg_name, extra_pkgs_dir, visited)
+        return 0, "", ""
+
+    return 0, "", ""
+
+
+def _install_process_hooks(
+    workspace_dir: str,
+    extra_pkgs_dir: str,
+    stop_evt: threading.Event,
+    token: int,
+):
+    def _hooked_system(cmd: str) -> int:
+        rc, _, _ = _run_emulated_command(
+            cmd, workspace_dir, extra_pkgs_dir, stop_evt, token, capture=False
+        )
+        return rc
 
     def _hooked_execv(path, argv):
         raise _RestartSignal(argv)
@@ -882,9 +1027,147 @@ def _install_io_hooks(stdin_q: queue.Queue, stop_evt: threading.Event, token: in
                 break
             _orig_time_sleep(min(0.05, remaining))
 
+    class _SafePopen:
+        def __init__(self, args, *pargs, **kwargs):
+            self.args = args
+            self.pid = os.getpid()
+            self.returncode = 0
+            text_mode = bool(
+                kwargs.get("text")
+                or kwargs.get("universal_newlines")
+                or kwargs.get("encoding")
+            )
+            stdout_target = kwargs.get("stdout")
+            stderr_target = kwargs.get("stderr")
+            capture = stdout_target == subprocess.PIPE
+            rc, out_str, err_str = _run_emulated_command(
+                args, workspace_dir, extra_pkgs_dir, stop_evt, token, capture=capture
+            )
+            self.returncode = rc
+            self._text_mode = text_mode
+            self._out_captured = stdout_target == subprocess.PIPE
+            self._err_captured = stderr_target == subprocess.PIPE
+            self._out_val = out_str if text_mode else out_str.encode("utf-8", errors="replace")
+            self._err_val = err_str if text_mode else err_str.encode("utf-8", errors="replace")
+
+            self.stdin = (io.StringIO() if text_mode else io.BytesIO()) if kwargs.get("stdin") == subprocess.PIPE else None
+            self.stdout = (io.StringIO(self._out_val) if text_mode else io.BytesIO(self._out_val)) if self._out_captured else None
+            self.stderr = (io.StringIO(self._err_val) if text_mode else io.BytesIO(self._err_val)) if self._err_captured else None
+
+        def communicate(self, input=None, timeout=None):
+            return (
+                self._out_val if self._out_captured else None,
+                self._err_val if self._err_captured else None,
+            )
+
+        def wait(self, timeout=None):
+            return self.returncode
+
+        def poll(self):
+            return self.returncode
+
+        def terminate(self):
+            pass
+
+        def kill(self):
+            pass
+
+        def send_signal(self, sig):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc_val, exc_tb):
+            for stream in (self.stdin, self.stdout, self.stderr):
+                if stream is not None:
+                    try:
+                        stream.close()
+                    except Exception:
+                        pass
+            return False
+
+    def _hooked_run(*popenargs, input=None, capture_output=False, timeout=None, check=False, **kwargs):
+        if capture_output:
+            kwargs["stdout"] = subprocess.PIPE
+            kwargs["stderr"] = subprocess.PIPE
+        with _SafePopen(*popenargs, **kwargs) as proc:
+            out, err = proc.communicate(input=input, timeout=timeout)
+            rc = proc.returncode
+        if check and rc != 0:
+            raise subprocess.CalledProcessError(rc, popenargs[0] if popenargs else "", output=out, stderr=err)
+        return subprocess.CompletedProcess(popenargs[0] if popenargs else "", rc, out, err)
+
+    def _hooked_call(*popenargs, timeout=None, **kwargs):
+        with _SafePopen(*popenargs, **kwargs) as proc:
+            return proc.wait(timeout=timeout)
+
+    def _hooked_check_call(*popenargs, **kwargs):
+        rc = _hooked_call(*popenargs, **kwargs)
+        if rc != 0:
+            raise subprocess.CalledProcessError(rc, popenargs[0] if popenargs else "")
+        return 0
+
+    def _hooked_check_output(*popenargs, timeout=None, **kwargs):
+        kwargs["stdout"] = subprocess.PIPE
+        res = _hooked_run(*popenargs, timeout=timeout, check=True, **kwargs)
+        return res.stdout
+
+    def _hooked_getstatusoutput(cmd):
+        rc, out, _ = _run_emulated_command(
+            cmd, workspace_dir, extra_pkgs_dir, stop_evt, token, capture=True
+        )
+        return rc, out.rstrip("\n")
+
+    def _hooked_getoutput(cmd):
+        return _hooked_getstatusoutput(cmd)[1]
+
+    class _SafePopenStream(io.StringIO):
+        def close(self):
+            super().close()
+            return None
+
+    def _hooked_popen(cmd, mode="r", buffering=-1):
+        _, out, _ = _run_emulated_command(
+            cmd, workspace_dir, extra_pkgs_dir, stop_evt, token, capture=True
+        )
+        return _SafePopenStream(out)
+
+    def _blocked_fork():
+        raise OSError("fork disabled in runtime")
+
+    def _blocked_posix_fork_exec(*args, **kwargs):
+        raise OSError("subprocess fork_exec disabled in runtime")
+
     os.system = _hooked_system
     os.execv = _hooked_execv
+    if _orig_os_popen is not None:
+        os.popen = _hooked_popen
+    if _orig_os_fork is not None:
+        os.fork = _blocked_fork
     time.sleep = _hooked_sleep
+    subprocess.Popen = _SafePopen
+    subprocess.run = _hooked_run
+    subprocess.call = _hooked_call
+    subprocess.check_call = _hooked_check_call
+    subprocess.check_output = _hooked_check_output
+    if _orig_sp_getoutput is not None:
+        subprocess.getoutput = _hooked_getoutput
+    if _orig_sp_getstatusoutput is not None:
+        subprocess.getstatusoutput = _hooked_getstatusoutput
+    if _posix_sp_mod is not None and _orig_posix_fork_exec is not None:
+        _posix_sp_mod.fork_exec = _blocked_posix_fork_exec
+
+
+def _install_io_hooks(stdin_q: queue.Queue, stop_evt: threading.Event, token: int):
+    stdout_writer = _CallbackWriter(_emit_output, token)
+    stderr_writer = _CallbackWriter(_emit_output, token)
+    stdin_reader = _QueueStdin(stdin_q, stop_evt, token)
+
+    sys.stdout = stdout_writer
+    sys.stderr = stderr_writer
+    sys.stdin = stdin_reader
+
     try:
         if socket.getdefaulttimeout() is None:
             socket.setdefaulttimeout(8.0)
@@ -898,7 +1181,22 @@ def _restore_io_hooks():
     sys.stdin = _orig_stdin
     os.system = _orig_os_system
     os.execv = _orig_os_execv
+    if _orig_os_popen is not None:
+        os.popen = _orig_os_popen
+    if _orig_os_fork is not None:
+        os.fork = _orig_os_fork
     time.sleep = _orig_time_sleep
+    subprocess.Popen = _orig_sp_popen
+    subprocess.run = _orig_sp_run
+    subprocess.call = _orig_sp_call
+    subprocess.check_call = _orig_sp_check_call
+    subprocess.check_output = _orig_sp_check_output
+    if _orig_sp_getoutput is not None:
+        subprocess.getoutput = _orig_sp_getoutput
+    if _orig_sp_getstatusoutput is not None:
+        subprocess.getstatusoutput = _orig_sp_getstatusoutput
+    if _posix_sp_mod is not None and _orig_posix_fork_exec is not None:
+        _posix_sp_mod.fork_exec = _orig_posix_fork_exec
     try:
         socket.setdefaulttimeout(_orig_socket_timeout)
     except Exception:
@@ -941,6 +1239,7 @@ def start_session(
         if workspace_dir not in sys.path:
             sys.path.insert(0, workspace_dir)
 
+        _install_process_hooks(workspace_dir, extra_pkgs_dir, local_stop, tok)
         _emit_state("INSTALLING", "Syncing…", tok)
         _emit_output("\033[38;5;51m[*] Preparing runtime...\033[0m ", tok)
 
