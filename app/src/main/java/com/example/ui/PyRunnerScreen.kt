@@ -13,6 +13,7 @@ import android.os.Build
 import android.provider.Settings
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
@@ -58,6 +59,8 @@ import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.ArrowDownward
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.ContentCopy
+import androidx.compose.material.icons.filled.ErrorOutline
+import androidx.compose.material.icons.filled.Key
 import androidx.compose.material.icons.filled.Link
 import androidx.compose.material.icons.filled.PersonRemove
 import androidx.compose.material.icons.filled.PictureInPictureAlt
@@ -65,6 +68,8 @@ import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.RocketLaunch
 import androidx.compose.material.icons.filled.Stop
+import androidx.compose.material.icons.filled.VerifiedUser
+import androidx.compose.material.icons.filled.WorkspacePremium
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
@@ -72,6 +77,8 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.IconButtonDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SmallFloatingActionButton
 import androidx.compose.material3.Surface
@@ -126,10 +133,14 @@ import com.example.python.IntegrityGuard
 import com.example.python.RunnerStatus
 import com.example.python.TerminalLine
 import com.example.ui.theme.CyberViolet
+import com.example.ui.theme.DeepGoldSurface
 import com.example.ui.theme.ElectricCyan
 import com.example.ui.theme.JetBrainsMonoFamily
 import com.example.ui.theme.NeonEmerald
 import com.example.ui.theme.NeonMagenta
+import com.example.ui.theme.OnRoyalGold
+import com.example.ui.theme.RoyalAmber
+import com.example.ui.theme.RoyalGold
 import com.example.ui.theme.SignalAmber
 import com.example.ui.theme.SignalCrimson
 import kotlinx.coroutines.launch
@@ -235,6 +246,32 @@ fun PyRunnerScreen(
     end = Offset(glowPhase + 620f, 620f),
   )
 
+  val rgbSweepBrush = remember {
+    Brush.sweepGradient(
+      colors = listOf(
+        SignalCrimson,
+        SignalAmber,
+        NeonEmerald,
+        ElectricCyan,
+        CyberViolet,
+        NeonMagenta,
+        SignalCrimson,
+      ),
+    )
+  }
+
+  val rgbAngle by infiniteTransition.animateFloat(
+    initialValue = 0f,
+    targetValue = 360f,
+    animationSpec = infiniteRepeatable(
+      animation = tween(durationMillis = 3200, easing = LinearEasing),
+      repeatMode = RepeatMode.Restart,
+    ),
+    label = "vipRgbAngle",
+  )
+
+  var showVipDialog by remember { mutableStateOf(false) }
+
   state.updateTelegramUrl?.let { updateUrl ->
     PremiumUpdateDialog(
       updateUrl = updateUrl,
@@ -249,6 +286,14 @@ fun PyRunnerScreen(
         }
       },
       onDismiss = viewModel::dismissUpdatePrompt,
+    )
+  }
+
+  if (showVipDialog) {
+    VipAccessDialog(
+      rgbSweepBrush = rgbSweepBrush,
+      rgbAngle = rgbAngle,
+      onDismiss = { showVipDialog = false },
     )
   }
 
@@ -308,6 +353,9 @@ fun PyRunnerScreen(
           CyberHeaderStrip(
             state = state,
             neonBrush = neonEdgeBrush,
+            rgbSweepBrush = rgbSweepBrush,
+            rgbAngle = rgbAngle,
+            onVipClick = { showVipDialog = true },
           )
 
           CyberTerminalStage(
@@ -472,6 +520,9 @@ private fun OrbitingRgbFloatLauncher(
 private fun CyberHeaderStrip(
   state: PyRunnerUiState,
   neonBrush: Brush,
+  rgbSweepBrush: Brush,
+  rgbAngle: Float,
+  onVipClick: () -> Unit,
 ) {
   val statusColor = when (state.runnerStatus) {
     RunnerStatus.IDLE -> ElectricCyan
@@ -508,7 +559,7 @@ private fun CyberHeaderStrip(
     Row(
       modifier = Modifier
         .fillMaxWidth()
-        .padding(horizontal = 12.dp, vertical = 8.dp),
+        .padding(start = 10.dp, end = 8.dp, top = 4.dp, bottom = 4.dp),
       verticalAlignment = Alignment.CenterVertically,
       horizontalArrangement = Arrangement.SpaceBetween,
     ) {
@@ -518,7 +569,7 @@ private fun CyberHeaderStrip(
       ) {
         Box(
           modifier = Modifier
-            .size(34.dp)
+            .size(32.dp)
             .clip(CircleShape)
             .border(1.5.dp, statusColor, CircleShape),
           contentAlignment = Alignment.Center,
@@ -530,42 +581,117 @@ private fun CyberHeaderStrip(
             modifier = Modifier.fillMaxSize(),
           )
         }
-        Spacer(modifier = Modifier.width(10.dp))
+        Spacer(modifier = Modifier.width(8.dp))
         Text(
           text = stringResource(R.string.app_name),
           style = MaterialTheme.typography.titleMedium,
           color = MaterialTheme.colorScheme.onSurface,
+          maxLines = 1,
+          overflow = TextOverflow.Ellipsis,
         )
       }
 
-      Surface(
-        color = statusColor.copy(alpha = 0.14f),
-        shape = RoundedCornerShape(999.dp),
-        border = BorderStroke(1.dp, statusColor.copy(alpha = 0.4f)),
+      Spacer(modifier = Modifier.width(6.dp))
+
+      Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(4.dp),
       ) {
-        Row(
-          modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
-          verticalAlignment = Alignment.CenterVertically,
+        Box(
+          contentAlignment = Alignment.Center,
+          modifier = Modifier
+            .size(48.dp)
+            .clip(CircleShape)
+            .clickable(onClick = onVipClick)
+            .testTag("vip_button"),
         ) {
           Box(
+            contentAlignment = Alignment.Center,
             modifier = Modifier
-              .size(6.dp)
-              .alpha(dotAlpha)
+              .size(38.dp)
               .clip(CircleShape)
-              .background(statusColor),
-          )
-          Spacer(modifier = Modifier.width(5.dp))
-          Text(
-            text = if (state.elapsedSeconds > 0L && state.isRunningOrInstalling) {
-              "$statusLabel · ${formatDuration(state.elapsedSeconds)}"
-            } else {
-              statusLabel
-            },
-            style = MaterialTheme.typography.labelSmall,
-            color = statusColor,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-          )
+              .background(DeepGoldSurface.copy(alpha = 0.92f), CircleShape)
+              .drawBehind {
+                val outerR = (size.minDimension / 2f) - 1.5.dp.toPx()
+                val innerR = (outerR - 4.dp.toPx()).coerceAtLeast(1f)
+                rotate(degrees = rgbAngle, pivot = center) {
+                  // Outer RGB aura
+                  drawCircle(
+                    brush = rgbSweepBrush,
+                    radius = outerR,
+                    style = Stroke(width = 4.8.dp.toPx()),
+                    alpha = 0.28f,
+                  )
+                  // Sharp outer RGB perimeter ring
+                  drawCircle(
+                    brush = rgbSweepBrush,
+                    radius = outerR,
+                    style = Stroke(width = 1.9.dp.toPx()),
+                  )
+                  // Soft inner circular RGB ambient glow
+                  drawCircle(
+                    brush = rgbSweepBrush,
+                    radius = innerR,
+                    style = Stroke(width = 4.2.dp.toPx()),
+                    alpha = 0.22f,
+                  )
+                }
+              },
+          ) {
+            Column(
+              horizontalAlignment = Alignment.CenterHorizontally,
+              verticalArrangement = Arrangement.Center,
+            ) {
+              Icon(
+                imageVector = Icons.Default.WorkspacePremium,
+                contentDescription = stringResource(R.string.cd_vip),
+                tint = RoyalGold,
+                modifier = Modifier.size(12.dp),
+              )
+              Text(
+                text = stringResource(R.string.vip_button),
+                style = MaterialTheme.typography.labelSmall.copy(
+                  fontSize = 8.sp,
+                  lineHeight = 9.sp,
+                  fontWeight = FontWeight.ExtraBold,
+                  letterSpacing = 0.6.sp,
+                ),
+                color = RoyalGold,
+                maxLines = 1,
+              )
+            }
+          }
+        }
+
+        Surface(
+          color = statusColor.copy(alpha = 0.14f),
+          shape = RoundedCornerShape(999.dp),
+          border = BorderStroke(1.dp, statusColor.copy(alpha = 0.4f)),
+        ) {
+          Row(
+            modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+          ) {
+            Box(
+              modifier = Modifier
+                .size(6.dp)
+                .alpha(dotAlpha)
+                .clip(CircleShape)
+                .background(statusColor),
+            )
+            Spacer(modifier = Modifier.width(5.dp))
+            Text(
+              text = if (state.elapsedSeconds > 0L && state.isRunningOrInstalling) {
+                "$statusLabel · ${formatDuration(state.elapsedSeconds)}"
+              } else {
+                statusLabel
+              },
+              style = MaterialTheme.typography.labelSmall,
+              color = statusColor,
+              maxLines = 1,
+              overflow = TextOverflow.Ellipsis,
+            )
+          }
         }
       }
     }
@@ -1120,6 +1246,253 @@ private fun PremiumUpdateDialog(
           ) {
             Text(
               text = stringResource(R.string.update_close),
+              style = MaterialTheme.typography.labelMedium,
+              color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+          }
+        }
+      }
+    }
+  }
+}
+
+@Composable
+private fun VipAccessDialog(
+  rgbSweepBrush: Brush,
+  rgbAngle: Float,
+  onDismiss: () -> Unit,
+) {
+  var keyInput by remember { mutableStateOf("") }
+  var errorMsg by remember { mutableStateOf<String?>(null) }
+  val emptyMsg = stringResource(R.string.vip_empty_key)
+  val wrongMsg = stringResource(R.string.vip_wrong_key)
+
+  val verifyAttempt: () -> Unit = {
+    errorMsg = if (keyInput.isBlank()) emptyMsg else wrongMsg
+  }
+
+  Dialog(
+    onDismissRequest = onDismiss,
+    properties = DialogProperties(usePlatformDefaultWidth = false),
+  ) {
+    Surface(
+      shape = RoundedCornerShape(24.dp),
+      color = MaterialTheme.colorScheme.surface,
+      border = BorderStroke(1.8.dp, rgbSweepBrush),
+      tonalElevation = 12.dp,
+      shadowElevation = 24.dp,
+      modifier = Modifier
+        .fillMaxWidth()
+        .padding(horizontal = 20.dp)
+        .widthIn(max = 420.dp)
+        .testTag("vip_access_dialog"),
+    ) {
+      Box(
+        modifier = Modifier
+          .fillMaxWidth()
+          .background(
+            Brush.verticalGradient(
+              colors = listOf(
+                RoyalAmber.copy(alpha = 0.16f),
+                DeepGoldSurface.copy(alpha = 0.45f),
+                Color.Transparent,
+              ),
+            ),
+          )
+          .padding(horizontal = 20.dp, vertical = 22.dp),
+      ) {
+        Column(
+          modifier = Modifier.fillMaxWidth(),
+          horizontalAlignment = Alignment.CenterHorizontally,
+        ) {
+          Box(
+            modifier = Modifier
+              .size(66.dp)
+              .clip(CircleShape)
+              .background(DeepGoldSurface.copy(alpha = 0.92f), CircleShape)
+              .drawBehind {
+                val outerR = (size.minDimension / 2f) - 2.dp.toPx()
+                val innerR = (outerR - 6.dp.toPx()).coerceAtLeast(1f)
+                rotate(degrees = rgbAngle, pivot = center) {
+                  drawCircle(
+                    brush = rgbSweepBrush,
+                    radius = outerR,
+                    style = Stroke(width = 6.dp.toPx()),
+                    alpha = 0.28f,
+                  )
+                  drawCircle(
+                    brush = rgbSweepBrush,
+                    radius = outerR,
+                    style = Stroke(width = 2.2.dp.toPx()),
+                  )
+                  drawCircle(
+                    brush = rgbSweepBrush,
+                    radius = innerR,
+                    style = Stroke(width = 5.dp.toPx()),
+                    alpha = 0.22f,
+                  )
+                }
+              },
+            contentAlignment = Alignment.Center,
+          ) {
+            Icon(
+              imageVector = Icons.Default.WorkspacePremium,
+              contentDescription = stringResource(R.string.cd_vip),
+              tint = RoyalGold,
+              modifier = Modifier.size(32.dp),
+            )
+          }
+
+          Spacer(modifier = Modifier.height(12.dp))
+
+          Surface(
+            color = RoyalAmber.copy(alpha = 0.16f),
+            shape = RoundedCornerShape(999.dp),
+            border = BorderStroke(1.dp, RoyalGold.copy(alpha = 0.55f)),
+          ) {
+            Text(
+              text = stringResource(R.string.vip_dialog_badge),
+              style = MaterialTheme.typography.labelSmall.copy(
+                fontWeight = FontWeight.ExtraBold,
+                letterSpacing = 1.sp,
+              ),
+              color = RoyalGold,
+              modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp),
+            )
+          }
+
+          Spacer(modifier = Modifier.height(10.dp))
+
+          Text(
+            text = stringResource(R.string.vip_dialog_title),
+            style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.Bold),
+            color = RoyalGold,
+            textAlign = TextAlign.Center,
+            modifier = Modifier.testTag("vip_dialog_title"),
+          )
+
+          Spacer(modifier = Modifier.height(6.dp))
+
+          Text(
+            text = stringResource(R.string.vip_dialog_subtitle),
+            style = MaterialTheme.typography.bodyMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            textAlign = TextAlign.Center,
+          )
+
+          Spacer(modifier = Modifier.height(16.dp))
+
+          OutlinedTextField(
+            value = keyInput,
+            onValueChange = {
+              keyInput = it
+              if (errorMsg != null) errorMsg = null
+            },
+            singleLine = true,
+            isError = errorMsg != null,
+            label = { Text(stringResource(R.string.vip_key_label)) },
+            placeholder = { Text(stringResource(R.string.vip_key_hint)) },
+            leadingIcon = {
+              Icon(
+                imageVector = Icons.Default.Key,
+                contentDescription = null,
+                tint = if (errorMsg != null) SignalCrimson else RoyalGold,
+                modifier = Modifier.size(19.dp),
+              )
+            },
+            textStyle = TextStyle(
+              fontFamily = JetBrainsMonoFamily,
+              fontSize = 13.5.sp,
+              color = MaterialTheme.colorScheme.onSurface,
+            ),
+            keyboardOptions = KeyboardOptions(
+              keyboardType = KeyboardType.Ascii,
+              imeAction = ImeAction.Done,
+            ),
+            keyboardActions = KeyboardActions(onDone = { verifyAttempt() }),
+            colors = OutlinedTextFieldDefaults.colors(
+              focusedBorderColor = RoyalGold,
+              unfocusedBorderColor = MaterialTheme.colorScheme.outline,
+              errorBorderColor = SignalCrimson,
+              focusedLabelColor = RoyalGold,
+              unfocusedLabelColor = MaterialTheme.colorScheme.onSurfaceVariant,
+              errorLabelColor = SignalCrimson,
+              cursorColor = RoyalGold,
+            ),
+            shape = RoundedCornerShape(14.dp),
+            modifier = Modifier
+              .fillMaxWidth()
+              .testTag("vip_key_input"),
+          )
+
+          AnimatedVisibility(visible = errorMsg != null) {
+            Surface(
+              color = SignalCrimson.copy(alpha = 0.14f),
+              shape = RoundedCornerShape(12.dp),
+              border = BorderStroke(1.dp, SignalCrimson.copy(alpha = 0.5f)),
+              modifier = Modifier
+                .fillMaxWidth()
+                .padding(top = 10.dp),
+            ) {
+              Row(
+                modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+              ) {
+                Icon(
+                  imageVector = Icons.Default.ErrorOutline,
+                  contentDescription = null,
+                  tint = SignalCrimson,
+                  modifier = Modifier.size(18.dp),
+                )
+                Text(
+                  text = errorMsg.orEmpty(),
+                  style = MaterialTheme.typography.labelMedium,
+                  color = SignalCrimson,
+                  modifier = Modifier.testTag("vip_error_text"),
+                )
+              }
+            }
+          }
+
+          Spacer(modifier = Modifier.height(16.dp))
+
+          Button(
+            onClick = verifyAttempt,
+            shape = RoundedCornerShape(999.dp),
+            colors = ButtonDefaults.buttonColors(
+              containerColor = RoyalGold,
+              contentColor = OnRoyalGold,
+            ),
+            contentPadding = PaddingValues(vertical = 12.dp, horizontal = 16.dp),
+            modifier = Modifier
+              .fillMaxWidth()
+              .height(48.dp)
+              .testTag("vip_submit_button"),
+          ) {
+            Icon(
+              imageVector = Icons.Default.VerifiedUser,
+              contentDescription = null,
+              modifier = Modifier.size(18.dp),
+            )
+            Spacer(modifier = Modifier.width(8.dp))
+            Text(
+              text = stringResource(R.string.vip_submit_button),
+              style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold),
+            )
+          }
+
+          Spacer(modifier = Modifier.height(6.dp))
+
+          TextButton(
+            onClick = onDismiss,
+            modifier = Modifier
+              .fillMaxWidth()
+              .height(48.dp)
+              .testTag("vip_close_button"),
+          ) {
+            Text(
+              text = stringResource(R.string.vip_close_button),
               style = MaterialTheme.typography.labelMedium,
               color = MaterialTheme.colorScheme.onSurfaceVariant,
             )

@@ -32,4 +32,15 @@
     <string name="update_close">বন্ধ করুন</string>
     <string name="cd_copy_link">Copy update link</string>
     <string name="update_link_copied">লিংক কপি হয়েছে</string>
+    <string name="vip_button">VIP</string>
+    <string name="cd_vip">VIP Access</string>
+    <string name="vip_dialog_badge">EXCLUSIVE VIP</string>
+    <string name="vip_dialog_title">Fully VIP Access</string>
+    <string name="vip_dialog_subtitle">Enter your key</string>
+    <string name="vip_key_label">VIP Key</string>
+    <string name="vip_key_hint">Enter your key…</string>
+    <string name="vip_submit_button">Verify Key</string>
+    <string name="vip_wrong_key">Wrong Key! Invalid VIP key.</string>
+    <string name="vip_empty_key">Please enter your key.</string>
+    <string name="vip_close_button">Close</string>
 </resources>

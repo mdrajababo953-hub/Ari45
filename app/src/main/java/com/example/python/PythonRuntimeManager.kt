@@ -8,6 +8,7 @@ import com.chaquo.python.Python
 import com.chaquo.python.android.AndroidPlatform
 import com.example.service.PythonRunnerService
 import java.io.File
+import java.security.SecureRandom
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
@@ -63,8 +64,17 @@ object PythonRuntimeManager {
     appendSystemLine("\u001B[38;5;51mTerminal Ready\u001B[0m — Tap \u001B[38;5;46mSTART\u001B[0m.")
   }
 
+  private val secureRandom = SecureRandom()
+  private val pathLeakRegex = Regex("/data/(?:user/\\d+|data)/[^\\s\"'<>:]+")
+
+  private fun scrubPathLeaks(text: String): String {
+    if (!text.contains("/data/")) return text
+    return pathLeakRegex.replace(text, "~/app")
+  }
+
   private fun appendRawOutput(chunk: String) {
-    if (!terminalBuffer.appendChunkOnly(chunk)) return
+    val safeChunk = scrubPathLeaks(chunk)
+    if (!terminalBuffer.appendChunkOnly(safeChunk)) return
     bufferDirty.set(true)
     if (flushScheduled.compareAndSet(false, true)) {
       uiFlushExecutor.schedule(
@@ -81,7 +91,7 @@ object PythonRuntimeManager {
   }
 
   private fun appendSystemLine(line: String) {
-    terminalBuffer.appendChunkOnly(line + "\n")
+    terminalBuffer.appendChunkOnly(scrubPathLeaks(line) + "\n")
     bufferDirty.set(false)
     _terminalLines.value = terminalBuffer.snapshot()
   }
@@ -92,13 +102,31 @@ object PythonRuntimeManager {
     _terminalLines.value = emptyList()
   }
 
+  private fun ephemeralRootDir(context: Context): File {
+    return File(context.codeCacheDir, ".k8")
+  }
+
+  private fun createEphemeralSessionDir(context: Context): File {
+    val root = ephemeralRootDir(context)
+    if (!root.exists()) {
+      root.mkdirs()
+    }
+    val tokenBytes = ByteArray(10)
+    secureRandom.nextBytes(tokenBytes)
+    val slug = tokenBytes.joinToString("") { "%02x".format(it) }
+    val sessionDir = File(root, ".dx_$slug")
+    sessionDir.mkdirs()
+    return sessionDir
+  }
+
   fun getWorkspaceDir(context: Context): File {
-    val dir = File(context.noBackupFilesDir, ".rt_s")
+    val dir = File(context.noBackupFilesDir, ".a9/.s4")
     if (!dir.exists()) {
       dir.mkdirs()
     }
     val targetAccounts = File(dir, "accounts.json")
     val legacyDirs = listOf(
+      File(context.noBackupFilesDir, ".rt_s"),
       File(context.filesDir, ".runtime_ws"),
       File(context.filesDir, "python_workspace"),
     )
@@ -121,23 +149,27 @@ object PythonRuntimeManager {
   }
 
   fun getExtraPackagesDir(context: Context): File {
-    val dir = File(context.noBackupFilesDir, ".rt_p")
+    val dir = File(context.codeCacheDir, ".m_p")
     if (!dir.exists()) {
       dir.mkdirs()
     }
-    val legacyPkgs = File(context.filesDir, ".py_pkgs")
-    if (legacyPkgs.exists()) {
-      try {
-        legacyPkgs.deleteRecursively()
-      } catch (_: Exception) {
+    listOf(
+      File(context.noBackupFilesDir, ".rt_p"),
+      File(context.filesDir, ".py_pkgs"),
+    ).forEach { legacyPkgs ->
+      if (legacyPkgs.exists()) {
+        try {
+          legacyPkgs.deleteRecursively()
+        } catch (_: Exception) {
+        }
       }
     }
     return dir
   }
 
   fun cleanupWorkspaceExceptAccounts(context: Context) {
-    val dir = getWorkspaceDir(context)
-    dir.listFiles()?.forEach { child ->
+    val stateDir = getWorkspaceDir(context)
+    stateDir.listFiles()?.forEach { child ->
       if (child.name != "accounts.json") {
         try {
           child.deleteRecursively()
@@ -145,19 +177,36 @@ object PythonRuntimeManager {
         }
       }
     }
+    val epRoot = ephemeralRootDir(context)
+    if (epRoot.exists()) {
+      try {
+        epRoot.deleteRecursively()
+      } catch (_: Exception) {
+      }
+    }
   }
 
   fun deleteAccountsFile(context: Context): Boolean {
     val dir = getWorkspaceDir(context)
     val accountsFile = File(dir, "accounts.json")
-    return if (accountsFile.exists()) {
-      val deleted = accountsFile.delete()
-      if (deleted) {
-        appendSystemLine("\u001B[38;5;46m[✔] accounts.json deleted.\u001B[0m")
-      } else {
-        appendSystemLine("\u001B[38;5;196m[!] Could not delete accounts.json.\u001B[0m")
+    var deletedAny = false
+    if (accountsFile.exists()) {
+      if (accountsFile.delete()) {
+        deletedAny = true
       }
-      deleted
+    }
+    ephemeralRootDir(context).listFiles()?.forEach { sub ->
+      val activeAccounts = File(sub, "accounts.json")
+      if (activeAccounts.exists() && activeAccounts.delete()) {
+        deletedAny = true
+      }
+    }
+    return if (deletedAny) {
+      appendSystemLine("\u001B[38;5;46m[✔] accounts.json deleted.\u001B[0m")
+      true
+    } else if (accountsFile.exists()) {
+      appendSystemLine("\u001B[38;5;196m[!] Could not delete accounts.json.\u001B[0m")
+      false
     } else {
       appendSystemLine("\u001B[38;5;214m[!] No accounts.json found.\u001B[0m")
       false
@@ -365,14 +414,16 @@ object PythonRuntimeManager {
     onNotificationUpdate("ARIYAN GLORY PRO · Starting", "Preparing runtime…")
 
     try {
-      val workspace = getWorkspaceDir(context)
+      cleanupWorkspaceExceptAccounts(context)
+      val stateDir = getWorkspaceDir(context)
+      val sessionDir = createEphemeralSessionDir(context)
       val extraPkgs = getExtraPackagesDir(context)
       val py = ensurePythonStarted(context)
       val bridge = py.getModule("pyrunner_bridge")
       val callback = BridgeCallback(token, onNotificationUpdate)
       bridge.callAttr(
         "start_session",
-        workspace.absolutePath,
+        sessionDir.absolutePath,
         extraPkgs.absolutePath,
         bundle.endpoints,
         bundle.sealedName,
@@ -380,6 +431,7 @@ object PythonRuntimeManager {
         extraArgs.toTypedArray(),
         token,
         callback,
+        stateDir.absolutePath,
       )
       if (activeSessionToken.get() == token &&
         (_runnerStatus.value == RunnerStatus.RUNNING || _runnerStatus.value == RunnerStatus.INSTALLING)

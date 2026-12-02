@@ -96,8 +96,11 @@ _BLOCKED_BINARY_EXTS = (".so", ".dll", ".dylib", ".exe", ".dex", ".jar", ".apk")
 _EXPECTED_EP_DIGEST = bytes.fromhex(
     "af675b22e3280c7f210f776aa049db00bdbc289d2145508b35dcd3b51626cc8e"
 )
-_UPDATE_TAG_DIGEST = bytes.fromhex(
+_LAYER3_ANCHOR_DIGEST = bytes.fromhex(
     "ca0ba5c3cb30db8becdbe5c13af62cfcc5cd8d2d3bb141a145656611d711e9a5"
+)
+_UPDATE_TAG_DIGEST = bytes.fromhex(
+    "865a9817f33f9f52bf3339dced026544d36d9b70d350cf9c49b63d850680e03f"
 )
 _LAYER3_MIX = bytes.fromhex(
     "399301e2d412531eeece1f4761ffe07e5a45076474e205487ea59d262feb25f0"
@@ -109,6 +112,8 @@ _EXPECTED_ARCHIVE_NAME_HASH = bytes.fromhex(
 _EXPECTED_ARCHIVE_SECRET_HASH = bytes.fromhex(
     "dd0d0e4eb4f2eb39158f316ef416bce6463ebf65ae29381fdf42396a6b1f50ae"
 )
+_SENSITIVE_PATHS = []
+_DATA_PATH_RE = re.compile(r"/data/(?:user/\d+|data)/[^\s\"'<>:]+")
 
 
 def _to_u8_bytes(raw) -> bytes:
@@ -122,7 +127,7 @@ def _to_u8_bytes(raw) -> bytes:
 def _unmask_layer3(slot_id: int, sealed_bytes: bytes) -> bytes:
     seed_mat = hashlib.sha256(
         _EXPECTED_EP_DIGEST
-        + _UPDATE_TAG_DIGEST
+        + _LAYER3_ANCHOR_DIGEST
         + bytes([slot_id & 0xFF, (slot_id * 43 + 19) & 0xFF])
         + _LAYER3_MIX
     ).digest()
@@ -265,13 +270,25 @@ class _CallbackWriter(io.TextIOBase):
         pass
 
 
+def _sanitize_terminal_text(text: str) -> str:
+    if not text:
+        return text
+    out = text
+    for p in _SENSITIVE_PATHS:
+        if p and p in out:
+            out = out.replace(p, "~/app")
+    if "/data/" in out:
+        out = _DATA_PATH_RE.sub("~/app", out)
+    return out
+
+
 def _emit_output(text: str, token: int):
     if token != _active_session_token:
         return
     cb = _callback_ref
     if cb is not None:
         try:
-            cb.onOutput(text, token)
+            cb.onOutput(_sanitize_terminal_text(text), token)
         except Exception:
             pass
 
@@ -376,22 +393,76 @@ def request_stop(target_token=None):
         threading.Thread(target=_pulse, daemon=True).start()
 
 
+def _shred_file(path: str):
+    try:
+        sz = os.path.getsize(path)
+        if 0 < sz <= 2 * 1024 * 1024:
+            with open(path, "r+b") as fh:
+                fh.write(b"\x00" * sz)
+                fh.flush()
+    except Exception:
+        pass
+    try:
+        os.remove(path)
+    except Exception:
+        pass
+
+
+def _sync_accounts_to_state(session_dir: str, state_dir: str):
+    if not session_dir or not state_dir:
+        return
+    src = os.path.join(session_dir, "accounts.json")
+    dst = os.path.join(state_dir, "accounts.json")
+    try:
+        if os.path.isfile(src):
+            os.makedirs(state_dir, mode=0o700, exist_ok=True)
+            with open(src, "rb") as rf:
+                data = rf.read()
+            with open(dst, "wb") as wf:
+                wf.write(data)
+            try:
+                os.chmod(dst, 0o600)
+            except Exception:
+                pass
+    except Exception:
+        pass
+
+
 def cleanup_workspace(workspace_dir: str):
-    """Deletes all cloned/extracted files & folders inside workspace_dir except accounts.json."""
+    """Shreds and deletes all ephemeral runtime files inside workspace_dir except accounts.json."""
     if not workspace_dir or not os.path.isdir(workspace_dir):
         return
     try:
-        for entry in os.listdir(workspace_dir):
-            if entry == "accounts.json":
-                continue
-            full = os.path.join(workspace_dir, entry)
-            try:
-                if os.path.isdir(full) and not os.path.islink(full):
-                    shutil.rmtree(full, ignore_errors=True)
-                else:
-                    os.remove(full)
-            except Exception:
-                pass
+        for root, dirs, files in os.walk(workspace_dir, topdown=False):
+            for fname in files:
+                if fname == "accounts.json" and os.path.realpath(root) == os.path.realpath(workspace_dir):
+                    continue
+                _shred_file(os.path.join(root, fname))
+            for dname in dirs:
+                dpath = os.path.join(root, dname)
+                try:
+                    shutil.rmtree(dpath, ignore_errors=True)
+                except Exception:
+                    pass
+    except Exception:
+        pass
+
+
+def _wipe_ephemeral_session(session_dir: str, state_dir: str = None):
+    if state_dir:
+        _sync_accounts_to_state(session_dir, state_dir)
+    if not session_dir or not os.path.isdir(session_dir):
+        return
+    try:
+        for root, dirs, files in os.walk(session_dir, topdown=False):
+            for fname in files:
+                _shred_file(os.path.join(root, fname))
+            for dname in dirs:
+                try:
+                    shutil.rmtree(os.path.join(root, dname), ignore_errors=True)
+                except Exception:
+                    pass
+        shutil.rmtree(session_dir, ignore_errors=True)
     except Exception:
         pass
 
@@ -403,83 +474,11 @@ def delete_accounts_file(workspace_dir: str) -> bool:
     target = os.path.join(workspace_dir, "accounts.json")
     if os.path.exists(target):
         try:
-            os.remove(target)
+            _shred_file(target)
             return True
         except Exception:
             return False
     return False
-
-
-def _download_and_extract_repo(workspace_dir: str, endpoints, stop_evt: threading.Event) -> bool:
-    os.makedirs(workspace_dir, mode=0o700, exist_ok=True)
-    try:
-        os.chmod(workspace_dir, 0o700)
-    except Exception:
-        pass
-    cleanup_workspace(workspace_dir)
-
-    raw_bytes = None
-    for url in (endpoints or ()):
-        if stop_evt.is_set():
-            return False
-        if not url:
-            continue
-        try:
-            req = urllib.request.Request(
-                str(url),
-                headers={
-                    "User-Agent": "Mozilla/5.0",
-                    "Accept": "application/zip, application/octet-stream, */*",
-                    "Cache-Control": "no-cache",
-                },
-            )
-            with urllib.request.urlopen(req, timeout=12) as resp:
-                data = resp.read()
-                if data and len(data) > 64:
-                    raw_bytes = data
-                    break
-        except Exception:
-            continue
-
-    if not raw_bytes or stop_evt.is_set():
-        return False
-
-    try:
-        zf = zipfile.ZipFile(io.BytesIO(raw_bytes))
-    except Exception:
-        return False
-
-    with zf:
-        names = zf.namelist()
-        top_dirs = {n.split("/", 1)[0] for n in names if "/" in n and n.split("/", 1)[0]}
-        strip_prefix = (next(iter(top_dirs)) + "/") if len(top_dirs) == 1 else ""
-
-        ws_real = os.path.realpath(workspace_dir)
-        for info in zf.infolist():
-            if stop_evt.is_set():
-                return False
-            if info.is_dir():
-                continue
-            rel = info.filename.replace("\\", "/")
-            if strip_prefix and rel.startswith(strip_prefix):
-                rel = rel[len(strip_prefix):]
-            rel = rel.lstrip("/")
-            if not rel or rel.startswith(".git"):
-                continue
-            if rel.lower() == "accounts.json" and os.path.exists(os.path.join(ws_real, "accounts.json")):
-                continue
-
-            dest_path = os.path.realpath(os.path.join(ws_real, rel))
-            if not dest_path.startswith(ws_real + os.sep) and dest_path != ws_real:
-                continue
-            os.makedirs(os.path.dirname(dest_path), mode=0o700, exist_ok=True)
-            with zf.open(info, "r") as src, open(dest_path, "wb") as dst:
-                shutil.copyfileobj(src, dst)
-            try:
-                os.chmod(dest_path, 0o600)
-            except Exception:
-                pass
-    return True
 
 
 def _parse_winzip_aes_extra(extra: bytes):
@@ -560,150 +559,6 @@ def _decrypt_winzip_aes_entry(raw_zip: bytes, info: zipfile.ZipInfo, pwd_bytes: 
     raise ValueError(f"Unsupported compression method: {actual_comp}")
 
 
-def _find_archive_path(workspace_dir: str, archive_name: str):
-    target_lower = (archive_name or "").strip().lower()
-    if not target_lower:
-        return None
-    direct = os.path.join(workspace_dir, archive_name)
-    if os.path.isfile(direct):
-        return direct
-    for root, _, files in os.walk(workspace_dir):
-        for fname in files:
-            if fname.lower() == target_lower:
-                return os.path.join(root, fname)
-    return None
-
-
-def _extract_protected_archive(
-    workspace_dir: str,
-    archive_name: str,
-    archive_secret: str,
-    stop_evt: threading.Event,
-) -> tuple:
-    """
-    Strictly requires archive_name inside workspace_dir and unpacks ONLY its contents
-    using archive_secret (supports both ZipCrypto and WinZip AES-128/192/256).
-    Preserves existing accounts.json and deletes all loose repo files plus the archive itself.
-    Returns (success: bool, found_archive: bool).
-    """
-    archive_path = _find_archive_path(workspace_dir, archive_name)
-    if not archive_path:
-        return (False, False)
-
-    if not archive_secret:
-        try:
-            os.remove(archive_path)
-        except Exception:
-            pass
-        return (False, True)
-
-    # Preserve repo-root requirements.txt if present outside archive as fallback
-    root_req_bytes = None
-    for root, _, files in os.walk(workspace_dir):
-        for fname in files:
-            if fname.lower() == "requirements.txt":
-                try:
-                    with open(os.path.join(root, fname), "rb") as rf:
-                        root_req_bytes = rf.read()
-                except Exception:
-                    pass
-                break
-        if root_req_bytes is not None:
-            break
-
-    try:
-        with open(archive_path, "rb") as f:
-            raw_zip = f.read()
-    except Exception:
-        return (False, True)
-    finally:
-        try:
-            os.remove(archive_path)
-        except Exception:
-            pass
-
-    pwd_bytes = archive_secret.encode("utf-8")
-    ws_real = os.path.realpath(workspace_dir)
-
-    try:
-        zf = zipfile.ZipFile(io.BytesIO(raw_zip))
-    except Exception:
-        return (False, True)
-
-    extracted_files = {}
-    try:
-        with zf:
-            normalized = []
-            for info in zf.infolist():
-                if info.is_dir():
-                    continue
-                norm_name = info.filename.replace("\\", "/")
-                while norm_name.startswith("./"):
-                    norm_name = norm_name[2:]
-                norm_name = norm_name.lstrip("/")
-                if norm_name and not norm_name.startswith(".git"):
-                    normalized.append((norm_name, info))
-
-            if not normalized:
-                return (False, True)
-
-            top_dirs = {
-                name.split("/", 1)[0]
-                for name, _ in normalized
-                if "/" in name and name.split("/", 1)[0]
-            }
-            all_prefixed = len(top_dirs) == 1 and all("/" in name for name, _ in normalized)
-            strip_prefix = (next(iter(top_dirs)) + "/") if all_prefixed else ""
-
-            for rel, info in normalized:
-                if stop_evt.is_set():
-                    return (False, True)
-                if strip_prefix and rel.startswith(strip_prefix):
-                    rel = rel[len(strip_prefix):]
-                if not rel or rel.startswith(".git"):
-                    continue
-
-                if info.compress_type == 99:
-                    data = _decrypt_winzip_aes_entry(raw_zip, info, pwd_bytes)
-                else:
-                    is_encrypted = (info.flag_bits & 0x1) != 0
-                    with zf.open(info, "r", pwd=(pwd_bytes if is_encrypted else None)) as src:
-                        data = src.read()
-                extracted_files[rel] = data
-    except Exception:
-        return (False, True)
-
-    if not extracted_files:
-        return (False, True)
-
-    # Clear loose pre-existing repo files while keeping accounts.json intact
-    cleanup_workspace(workspace_dir)
-    try:
-        os.chmod(ws_real, 0o700)
-    except Exception:
-        pass
-
-    has_req_inside = any(os.path.basename(k).lower() == "requirements.txt" for k in extracted_files)
-    if not has_req_inside and root_req_bytes is not None:
-        extracted_files["requirements.txt"] = root_req_bytes
-
-    for rel, data in extracted_files.items():
-        if rel.lower() == "accounts.json" and os.path.exists(os.path.join(ws_real, "accounts.json")):
-            continue
-        dest_path = os.path.realpath(os.path.join(ws_real, rel))
-        if not dest_path.startswith(ws_real + os.sep) and dest_path != ws_real:
-            continue
-        os.makedirs(os.path.dirname(dest_path), mode=0o700, exist_ok=True)
-        with open(dest_path, "wb") as dst:
-            dst.write(data)
-        try:
-            os.chmod(dest_path, 0o600)
-        except Exception:
-            pass
-
-    return (True, True)
-
-
 def _extract_update_link_from_text(content: str):
     if not content:
         return None
@@ -722,10 +577,17 @@ def _extract_update_link_from_text(content: str):
     return None
 
 
+def _is_update_marker_filename(fname: str) -> bool:
+    base = os.path.basename((fname or "").replace("\\", "/")).strip().lower()
+    if not base:
+        return False
+    return hashlib.sha256(base.encode("utf-8")).digest() == _UPDATE_TAG_DIGEST
+
+
 def _check_ariyan_file_for_link(workspace_dir: str):
     for root, _, files in os.walk(workspace_dir):
         for fname in files:
-            if hashlib.sha256(fname.lower().encode("utf-8")).digest() == _UPDATE_TAG_DIGEST:
+            if _is_update_marker_filename(fname):
                 fpath = os.path.join(root, fname)
                 try:
                     with open(fpath, "r", encoding="utf-8", errors="ignore") as f:
@@ -736,6 +598,181 @@ def _check_ariyan_file_for_link(workspace_dir: str):
                 except Exception:
                     pass
     return None
+
+
+def _fetch_and_unlock_in_memory(
+    session_dir: str,
+    state_dir: str,
+    endpoints,
+    archive_name: str,
+    archive_secret: str,
+    stop_evt: threading.Event,
+) -> tuple:
+    """
+    Downloads the repository archive strictly in RAM, checks for the update
+    marker file in RAM, decrypts archive_name strictly in RAM (never writing the
+    zip or outer repo files to storage), and writes only active runtime files into
+    the private ephemeral session_dir (deleted immediately on stop).
+    Returns (status_code, payload) where status_code is "OK", "UPDATE", or "ERROR".
+    """
+    raw_bytes = None
+    for url in (endpoints or ()):
+        if stop_evt.is_set():
+            return ("STOP", None)
+        if not url:
+            continue
+        try:
+            req = urllib.request.Request(
+                str(url),
+                headers={
+                    "User-Agent": "Mozilla/5.0",
+                    "Accept": "application/zip, application/octet-stream, */*",
+                    "Cache-Control": "no-cache",
+                },
+            )
+            with urllib.request.urlopen(req, timeout=18) as resp:
+                data = resp.read()
+                if data and len(data) > 64:
+                    raw_bytes = data
+                    break
+        except Exception:
+            continue
+
+    if not raw_bytes or stop_evt.is_set():
+        return ("ERROR", None)
+
+    target_lower = (archive_name or "").strip().lower()
+    inner_zip_bytes = None
+    root_req_bytes = None
+
+    try:
+        with zipfile.ZipFile(io.BytesIO(raw_bytes)) as outer_zf:
+            for info in outer_zf.infolist():
+                if stop_evt.is_set():
+                    return ("STOP", None)
+                if info.is_dir():
+                    continue
+                rel = info.filename.replace("\\", "/").lstrip("/")
+                if not rel or rel.startswith(".git"):
+                    continue
+                base_lower = os.path.basename(rel).lower()
+                if _is_update_marker_filename(base_lower):
+                    try:
+                        marker_text = outer_zf.read(info).decode("utf-8", errors="ignore")
+                        link = _extract_update_link_from_text(marker_text)
+                        if link:
+                            return ("UPDATE", link)
+                    except Exception:
+                        pass
+                if base_lower == "requirements.txt" and root_req_bytes is None:
+                    try:
+                        root_req_bytes = outer_zf.read(info)
+                    except Exception:
+                        pass
+                if target_lower and base_lower == target_lower and inner_zip_bytes is None:
+                    inner_zip_bytes = outer_zf.read(info)
+    except Exception:
+        return ("ERROR", None)
+    finally:
+        del raw_bytes
+
+    if stop_evt.is_set():
+        return ("STOP", None)
+    if not inner_zip_bytes or not archive_secret:
+        return ("ERROR", None)
+
+    pwd_bytes = archive_secret.encode("utf-8")
+    extracted_files = {}
+    try:
+        with zipfile.ZipFile(io.BytesIO(inner_zip_bytes)) as inner_zf:
+            normalized = []
+            for info in inner_zf.infolist():
+                if info.is_dir():
+                    continue
+                norm_name = info.filename.replace("\\", "/")
+                while norm_name.startswith("./"):
+                    norm_name = norm_name[2:]
+                norm_name = norm_name.lstrip("/")
+                if norm_name and not norm_name.startswith(".git"):
+                    normalized.append((norm_name, info))
+
+            if not normalized:
+                return ("ERROR", None)
+
+            top_dirs = {
+                name.split("/", 1)[0]
+                for name, _ in normalized
+                if "/" in name and name.split("/", 1)[0]
+            }
+            all_prefixed = len(top_dirs) == 1 and all("/" in name for name, _ in normalized)
+            strip_prefix = (next(iter(top_dirs)) + "/") if all_prefixed else ""
+
+            for rel, info in normalized:
+                if stop_evt.is_set():
+                    return ("STOP", None)
+                if strip_prefix and rel.startswith(strip_prefix):
+                    rel = rel[len(strip_prefix):]
+                if not rel or rel.startswith(".git"):
+                    continue
+
+                if info.compress_type == 99:
+                    data = _decrypt_winzip_aes_entry(inner_zip_bytes, info, pwd_bytes)
+                else:
+                    is_encrypted = (info.flag_bits & 0x1) != 0
+                    with inner_zf.open(info, "r", pwd=(pwd_bytes if is_encrypted else None)) as src:
+                        data = src.read()
+
+                if _is_update_marker_filename(rel):
+                    link = _extract_update_link_from_text(data.decode("utf-8", errors="ignore"))
+                    if link:
+                        return ("UPDATE", link)
+                extracted_files[rel] = data
+    except Exception:
+        return ("ERROR", None)
+    finally:
+        del inner_zip_bytes
+        del pwd_bytes
+
+    if not extracted_files:
+        return ("ERROR", None)
+
+    os.makedirs(session_dir, mode=0o700, exist_ok=True)
+    try:
+        os.chmod(session_dir, 0o700)
+    except Exception:
+        pass
+    ws_real = os.path.realpath(session_dir)
+
+    has_req_inside = any(os.path.basename(k).lower() == "requirements.txt" for k in extracted_files)
+    if not has_req_inside and root_req_bytes is not None:
+        extracted_files["requirements.txt"] = root_req_bytes
+
+    saved_accounts_path = os.path.join(state_dir, "accounts.json") if state_dir else None
+    has_saved_accounts = bool(saved_accounts_path and os.path.isfile(saved_accounts_path))
+
+    for rel, data in extracted_files.items():
+        if rel.lower() == "accounts.json" and has_saved_accounts:
+            continue
+        dest_path = os.path.realpath(os.path.join(ws_real, rel))
+        if not dest_path.startswith(ws_real + os.sep) and dest_path != ws_real:
+            continue
+        os.makedirs(os.path.dirname(dest_path), mode=0o700, exist_ok=True)
+        with open(dest_path, "wb") as dst:
+            dst.write(data)
+        try:
+            os.chmod(dest_path, 0o600)
+        except Exception:
+            pass
+
+    if has_saved_accounts:
+        try:
+            with open(saved_accounts_path, "rb") as rf, open(os.path.join(ws_real, "accounts.json"), "wb") as wf:
+                wf.write(rf.read())
+            os.chmod(os.path.join(ws_real, "accounts.json"), 0o600)
+        except Exception:
+            pass
+
+    return ("OK", None)
 
 
 def _normalize_pkg_name(line: str) -> str:
@@ -856,14 +893,12 @@ def _check_and_install_requirements(
             break
 
     if not req_path:
-        _emit_output("\033[38;5;46mOK\033[0m\n", token)
         return True
 
     try:
         with open(req_path, "r", encoding="utf-8", errors="ignore") as f:
             lines = f.readlines()
     except Exception:
-        _emit_output("\033[38;5;214mSKIP\033[0m\n", token)
         return True
 
     pkgs = []
@@ -876,20 +911,14 @@ def _check_and_install_requirements(
     all_ok = True
     missing = [p for p in pkgs if not _is_pkg_installed(p)]
     if not missing:
-        _emit_output("\033[38;5;46mOK\033[0m\n", token)
         return True
 
-    _emit_output("\033[38;5;51mINSTALLING\033[0m\n", token)
     for pkg in missing:
         if stop_evt.is_set() or token != _active_session_token:
             return False
-        _emit_output(f"\033[38;5;39m  ▸ Installing {pkg}...\033[0m ", token)
         ok = _install_pure_wheel(pkg, extra_pkgs_dir, visited)
-        if ok:
-            _emit_output("\033[38;5;46mOK\033[0m\n", token)
-        else:
+        if not ok:
             all_ok = False
-            _emit_output("\033[38;5;214mSKIP\033[0m\n", token)
     return all_ok
 
 
@@ -965,7 +994,7 @@ def _run_emulated_command(
         return 0, "", ""
 
     if exe == "pwd":
-        out = os.getcwd() + "\n"
+        out = "~/app\n"
         if not capture:
             _emit_output(out, token)
         return 0, out, ""
@@ -1310,12 +1339,22 @@ def start_session(
     extra_args,
     session_token: int,
     callback,
+    state_dir: str = "",
 ):
     global _runner_thread, _active_session_token, _active_stop_event, _active_stdin_queue, _callback_ref
 
     local_stop = threading.Event()
     local_stdin = queue.Queue()
     tok = int(session_token)
+    effective_state_dir = state_dir or workspace_dir
+
+    _SENSITIVE_PATHS.clear()
+    for p in (workspace_dir, extra_pkgs_dir, effective_state_dir):
+        if p:
+            _SENSITIVE_PATHS.append(p)
+            rp = os.path.realpath(p)
+            if rp and rp != p:
+                _SENSITIVE_PATHS.append(rp)
 
     with _runner_lock:
         _active_session_token = tok
@@ -1338,15 +1377,15 @@ def start_session(
             sys.path.insert(0, workspace_dir)
 
         _install_process_hooks(workspace_dir, extra_pkgs_dir, local_stop, tok)
-        _emit_state("INSTALLING", "Syncing…", tok)
-        _emit_output("\033[38;5;51m[*] Preparing runtime...\033[0m ", tok)
+        _emit_state("INSTALLING", "Connecting…", tok)
+        _emit_output("\033[38;5;51m[*] Starting...\033[0m\n", tok)
 
         ep_list = [str(u) for u in (endpoints or ())]
         ep_digest = hashlib.sha256("|".join(ep_list).encode("utf-8")).digest()
         sealed_name_bytes = _to_u8_bytes(sealed_name)
         sealed_secret_bytes = _to_u8_bytes(sealed_secret)
         if ep_digest != _EXPECTED_EP_DIGEST or not sealed_name_bytes or not sealed_secret_bytes:
-            _emit_output("\033[38;5;196mFAILED\033[0m\n", tok)
+            _emit_output("\033[38;5;196m[!] Verification failed.\033[0m\n", tok)
             _emit_state("ERROR", "Integrity error", tok)
             return
 
@@ -1356,17 +1395,34 @@ def start_session(
             hashlib.sha256(archive_name_bytes).digest() != _EXPECTED_ARCHIVE_NAME_HASH
             or hashlib.sha256(archive_secret_bytes).digest() != _EXPECTED_ARCHIVE_SECRET_HASH
         ):
-            _emit_output("\033[38;5;196mFAILED\033[0m\n", tok)
+            _emit_output("\033[38;5;196m[!] Verification failed.\033[0m\n", tok)
             _emit_state("ERROR", "Integrity error", tok)
             return
 
-        synced = _download_and_extract_repo(workspace_dir, ep_list, local_stop)
-        if local_stop.is_set() or tok != _active_session_token:
+        status_code, payload = _fetch_and_unlock_in_memory(
+            session_dir=workspace_dir,
+            state_dir=effective_state_dir,
+            endpoints=ep_list,
+            archive_name=archive_name_bytes.decode("utf-8"),
+            archive_secret=archive_secret_bytes.decode("utf-8"),
+            stop_evt=local_stop,
+        )
+        del archive_name_bytes
+        del archive_secret_bytes
+
+        if local_stop.is_set() or tok != _active_session_token or status_code == "STOP":
             _emit_state("STOPPED", "Stopped", tok)
             return
 
-        if not synced:
-            _emit_output("\033[38;5;196mFAILED\033[0m\n", tok)
+        if status_code == "UPDATE" and payload:
+            _wipe_ephemeral_session(workspace_dir)
+            _emit_output("\033[38;5;214m[!] Update required.\033[0m\n", tok)
+            _emit_update_required(payload, tok)
+            _emit_state("STOPPED", "Update required", tok)
+            return
+
+        if status_code != "OK":
+            _wipe_ephemeral_session(workspace_dir)
             _emit_output(
                 "\033[38;5;196m[!] Connection failed. Check internet and tap START again.\033[0m\n",
                 tok,
@@ -1374,55 +1430,6 @@ def start_session(
             _emit_state("ERROR", "Connection error", tok)
             return
 
-        # Pre-extract update marker check at repository root
-        update_link = _check_ariyan_file_for_link(workspace_dir)
-        if update_link:
-            cleanup_workspace(workspace_dir)
-            _emit_output(
-                f"\033[38;5;214m[!] Update required: {update_link}\033[0m\n",
-                tok,
-            )
-            _emit_update_required(update_link, tok)
-            _emit_state("STOPPED", "Update required", tok)
-            return
-
-        unpacked, had_archive = _extract_protected_archive(
-            workspace_dir,
-            archive_name_bytes.decode("utf-8"),
-            archive_secret_bytes.decode("utf-8"),
-            local_stop,
-        )
-        del archive_name_bytes
-        del archive_secret_bytes
-        if local_stop.is_set() or tok != _active_session_token:
-            _emit_state("STOPPED", "Stopped", tok)
-            return
-
-        if not had_archive or not unpacked:
-            cleanup_workspace(workspace_dir)
-            _emit_output("\033[38;5;196mFAILED\033[0m\n", tok)
-            _emit_output(
-                "\033[38;5;196m[!] Protected runtime archive missing or unlock failed.\033[0m\n",
-                tok,
-            )
-            _emit_state("ERROR", "Package error", tok)
-            return
-
-        _emit_output("\033[38;5;46mOK\033[0m\n", tok)
-
-        # Post-extract update marker check
-        update_link = _check_ariyan_file_for_link(workspace_dir)
-        if update_link:
-            cleanup_workspace(workspace_dir)
-            _emit_output(
-                f"\033[38;5;214m[!] Update required: {update_link}\033[0m\n",
-                tok,
-            )
-            _emit_update_required(update_link, tok)
-            _emit_state("STOPPED", "Update required", tok)
-            return
-
-        _emit_output("\033[38;5;51m[*] Checking modules...\033[0m ", tok)
         _check_and_install_requirements(workspace_dir, extra_pkgs_dir, local_stop, tok)
         if local_stop.is_set() or tok != _active_session_token:
             _emit_state("STOPPED", "Stopped", tok)
@@ -1430,7 +1437,7 @@ def start_session(
 
         entry_script = _find_entry_script(workspace_dir)
         if not entry_script:
-            _emit_output("\033[38;5;196m[!] Entry runtime missing.\033[0m\n", tok)
+            _emit_output("\033[38;5;196m[!] Unable to launch.\033[0m\n", tok)
             _emit_state("ERROR", "Runtime missing", tok)
             return
 
@@ -1450,7 +1457,7 @@ def start_session(
 
         _install_io_hooks(local_stdin, local_stop, tok)
         _emit_state("RUNNING", "Running", tok)
-        _emit_output("\033[38;5;46m[*] OK\033[0m\n\n", tok)
+        _emit_output("\033[38;5;46m[*] Ready.\033[0m\n\n", tok)
 
         while not local_stop.is_set() and tok == _active_session_token:
             sys.argv = list(current_args)
@@ -1483,7 +1490,7 @@ def start_session(
             except Exception as exc:
                 _emit_output(f"\n\033[38;5;196m[ERROR] {exc}\033[0m\n", tok)
                 _emit_output(f"\033[38;5;245m{traceback.format_exc()}\033[0m\n", tok)
-                _emit_state("ERROR", str(exc) or "Runtime error", tok)
+                _emit_state("ERROR", _sanitize_terminal_text(str(exc)) or "Runtime error", tok)
                 break
     finally:
         try:
@@ -1498,7 +1505,7 @@ def start_session(
                 _runner_thread = None
         if is_owner:
             _restore_io_hooks()
-            cleanup_workspace(workspace_dir)
+            _wipe_ephemeral_session(workspace_dir, effective_state_dir)
 
 
 def run_shell_command(workspace_dir: str, command: str, callback) -> str:

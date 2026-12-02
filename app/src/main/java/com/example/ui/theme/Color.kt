@@ -21,6 +21,10 @@ val VioletContainer = Color(0xFF2B104E)
 
 val NeonMagenta = Color(0xFFEC4899)
 val SignalAmber = Color(0xFFFBBF24)
+val RoyalGold = Color(0xFFFFD166)
+val RoyalAmber = Color(0xFFF59E0B)
+val DeepGoldSurface = Color(0xFF281C05)
+val OnRoyalGold = Color(0xFF261700)
 val SignalCrimson = Color(0xFFFF4D6D)
 val CrimsonContainer = Color(0xFF4A0718)
 
