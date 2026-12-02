@@ -65,7 +65,9 @@ object PythonRuntimeManager {
   }
 
   private val secureRandom = SecureRandom()
-  private val pathLeakRegex = Regex("/data/(?:user/\\d+|data)/[^\\s\"'<>:]+")
+  private val pathLeakRegex = Regex(
+    "/data/(?:user/\\d+|data)/[^/\\s\"'<>:]+(?:/(?:no_backup|code_cache|files|cache)(?:/\\.[^/\\s\"'<>:]+)*)?",
+  )
 
   private fun scrubPathLeaks(text: String): String {
     if (!text.contains("/data/")) return text
@@ -103,7 +105,7 @@ object PythonRuntimeManager {
   }
 
   private fun ephemeralRootDir(context: Context): File {
-    return File(context.codeCacheDir, ".k8")
+    return File(context.noBackupFilesDir, ".sys/.v3")
   }
 
   private fun createEphemeralSessionDir(context: Context): File {
@@ -114,7 +116,7 @@ object PythonRuntimeManager {
     val tokenBytes = ByteArray(10)
     secureRandom.nextBytes(tokenBytes)
     val slug = tokenBytes.joinToString("") { "%02x".format(it) }
-    val sessionDir = File(root, ".dx_$slug")
+    val sessionDir = File(root, ".r_$slug")
     sessionDir.mkdirs()
     return sessionDir
   }
@@ -149,11 +151,12 @@ object PythonRuntimeManager {
   }
 
   fun getExtraPackagesDir(context: Context): File {
-    val dir = File(context.codeCacheDir, ".m_p")
+    val dir = File(context.noBackupFilesDir, ".sys/.m_p")
     if (!dir.exists()) {
       dir.mkdirs()
     }
     listOf(
+      File(context.codeCacheDir, ".m_p"),
       File(context.noBackupFilesDir, ".rt_p"),
       File(context.filesDir, ".py_pkgs"),
     ).forEach { legacyPkgs ->
@@ -177,11 +180,15 @@ object PythonRuntimeManager {
         }
       }
     }
-    val epRoot = ephemeralRootDir(context)
-    if (epRoot.exists()) {
-      try {
-        epRoot.deleteRecursively()
-      } catch (_: Exception) {
+    listOf(
+      ephemeralRootDir(context),
+      File(context.codeCacheDir, ".k8"),
+    ).forEach { epRoot ->
+      if (epRoot.exists()) {
+        try {
+          epRoot.deleteRecursively()
+        } catch (_: Exception) {
+        }
       }
     }
   }
@@ -195,10 +202,17 @@ object PythonRuntimeManager {
         deletedAny = true
       }
     }
-    ephemeralRootDir(context).listFiles()?.forEach { sub ->
-      val activeAccounts = File(sub, "accounts.json")
-      if (activeAccounts.exists() && activeAccounts.delete()) {
-        deletedAny = true
+    val epRoot = ephemeralRootDir(context)
+    if (epRoot.exists()) {
+      epRoot.walkTopDown().maxDepth(3).forEach { candidate ->
+        if (candidate.isFile && candidate.name == "accounts.json") {
+          try {
+            if (candidate.delete()) {
+              deletedAny = true
+            }
+          } catch (_: Exception) {
+          }
+        }
       }
     }
     return if (deletedAny) {

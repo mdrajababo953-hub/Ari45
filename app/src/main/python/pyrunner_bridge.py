@@ -3,6 +3,7 @@
 PyRunner Bridge for Chaquopy
 """
 import asyncio
+import builtins
 import ctypes
 import hashlib
 import hmac as _hmac
@@ -22,6 +23,7 @@ import ssl
 import struct
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import traceback
@@ -42,6 +44,8 @@ _callback_ref = None
 _orig_stdin = sys.stdin
 _orig_stdout = sys.stdout
 _orig_stderr = sys.stderr
+_orig_builtins_open = builtins.open
+_orig_io_open = io.open
 _orig_os_system = os.system
 _orig_os_execv = os.execv
 _orig_os_popen = getattr(os, "popen", None)
@@ -55,6 +59,12 @@ _fallback_signal_handlers = {}
 _orig_requests_session_cls = None
 _orig_requests_session_request = None
 _global_timeout_sentinel = getattr(socket, "_GLOBAL_DEFAULT_TIMEOUT", object())
+_orig_env_home = os.environ.get("HOME")
+_orig_env_pwd = os.environ.get("PWD")
+_orig_env_tmpdir = os.environ.get("TMPDIR")
+_orig_env_temp = os.environ.get("TEMP")
+_orig_env_tmp = os.environ.get("TMP")
+_orig_tempfile_dir = getattr(tempfile, "tempdir", None)
 _orig_sp_popen = subprocess.Popen
 _orig_sp_run = subprocess.run
 _orig_sp_call = subprocess.call
@@ -113,7 +123,30 @@ _EXPECTED_ARCHIVE_SECRET_HASH = bytes.fromhex(
     "dd0d0e4eb4f2eb39158f316ef416bce6463ebf65ae29381fdf42396a6b1f50ae"
 )
 _SENSITIVE_PATHS = []
-_DATA_PATH_RE = re.compile(r"/data/(?:user/\d+|data)/[^\s\"'<>:]+")
+_SESSION_ROOT_REAL = ""
+_DATA_PATH_RE = re.compile(
+    r"/data/(?:user/\d+|data)/[^/\s\"'<>:]+(?:/(?:no_backup|code_cache|files|cache)(?:/\.[^/\s\"'<>:]+)*)?"
+)
+
+
+def _register_sensitive_paths(*paths):
+    _SENSITIVE_PATHS.clear()
+    candidates = set()
+    for p in paths:
+        if not p:
+            continue
+        for item in (p, os.path.realpath(p), os.path.abspath(p)):
+            if not item:
+                continue
+            cleaned = item.rstrip(os.sep)
+            if not cleaned:
+                continue
+            candidates.add(cleaned)
+            if cleaned.startswith("/data/user/0/"):
+                candidates.add("/data/data/" + cleaned[len("/data/user/0/"):])
+            elif cleaned.startswith("/data/data/"):
+                candidates.add("/data/user/0/" + cleaned[len("/data/data/"):])
+    _SENSITIVE_PATHS.extend(sorted(candidates, key=len, reverse=True))
 
 
 def _to_u8_bytes(raw) -> bytes:
@@ -408,22 +441,38 @@ def _shred_file(path: str):
         pass
 
 
-def _sync_accounts_to_state(session_dir: str, state_dir: str):
-    if not session_dir or not state_dir:
+def _sync_accounts_to_state(session_dirs, state_dir: str):
+    if not session_dirs or not state_dir:
         return
-    src = os.path.join(session_dir, "accounts.json")
+    if isinstance(session_dirs, str):
+        candidates = [session_dirs]
+    else:
+        candidates = [d for d in session_dirs if d]
+    newest_src = None
+    newest_mtime = -1.0
+    for d in candidates:
+        p = os.path.join(d, "accounts.json")
+        try:
+            if os.path.isfile(p) and os.path.getsize(p) > 0:
+                mt = os.path.getmtime(p)
+                if newest_src is None or mt > newest_mtime:
+                    newest_src = p
+                    newest_mtime = mt
+        except Exception:
+            pass
+    if not newest_src:
+        return
     dst = os.path.join(state_dir, "accounts.json")
     try:
-        if os.path.isfile(src):
-            os.makedirs(state_dir, mode=0o700, exist_ok=True)
-            with open(src, "rb") as rf:
-                data = rf.read()
-            with open(dst, "wb") as wf:
-                wf.write(data)
-            try:
-                os.chmod(dst, 0o600)
-            except Exception:
-                pass
+        os.makedirs(state_dir, mode=0o700, exist_ok=True)
+        with _orig_builtins_open(newest_src, "rb") as rf:
+            data = rf.read()
+        with _orig_builtins_open(dst, "wb") as wf:
+            wf.write(data)
+        try:
+            os.chmod(dst, 0o600)
+        except Exception:
+            pass
     except Exception:
         pass
 
@@ -448,9 +497,10 @@ def cleanup_workspace(workspace_dir: str):
         pass
 
 
-def _wipe_ephemeral_session(session_dir: str, state_dir: str = None):
+def _wipe_ephemeral_session(session_dir: str, state_dir: str = None, extra_sync_dirs=None):
     if state_dir:
-        _sync_accounts_to_state(session_dir, state_dir)
+        sync_dirs = list(extra_sync_dirs or ()) + ([session_dir] if session_dir else [])
+        _sync_accounts_to_state(sync_dirs, state_dir)
     if not session_dir or not os.path.isdir(session_dir):
         return
     try:
@@ -682,37 +732,65 @@ def _fetch_and_unlock_in_memory(
         return ("ERROR", None)
 
     pwd_bytes = archive_secret.encode("utf-8")
+    extracted_dirs = set()
     extracted_files = {}
     try:
         with zipfile.ZipFile(io.BytesIO(inner_zip_bytes)) as inner_zf:
+            dir_entries = []
             normalized = []
             for info in inner_zf.infolist():
-                if info.is_dir():
-                    continue
                 norm_name = info.filename.replace("\\", "/")
                 while norm_name.startswith("./"):
                     norm_name = norm_name[2:]
                 norm_name = norm_name.lstrip("/")
-                if norm_name and not norm_name.startswith(".git"):
-                    normalized.append((norm_name, info))
+                if (
+                    not norm_name
+                    or norm_name == "__MACOSX"
+                    or norm_name.startswith("__MACOSX/")
+                    or norm_name == ".git"
+                    or norm_name.startswith(".git/")
+                ):
+                    continue
+                if info.is_dir() or norm_name.endswith("/"):
+                    cleaned_dir = norm_name.rstrip("/")
+                    if cleaned_dir:
+                        dir_entries.append(cleaned_dir)
+                    continue
+                normalized.append((norm_name, info))
 
             if not normalized:
                 return ("ERROR", None)
 
+            all_names = dir_entries + [name for name, _ in normalized]
             top_dirs = {
                 name.split("/", 1)[0]
-                for name, _ in normalized
-                if "/" in name and name.split("/", 1)[0]
+                for name in all_names
+                if name.split("/", 1)[0]
             }
-            all_prefixed = len(top_dirs) == 1 and all("/" in name for name, _ in normalized)
+            all_prefixed = (
+                len(top_dirs) == 1
+                and all("/" in name for name, _ in normalized)
+            )
             strip_prefix = (next(iter(top_dirs)) + "/") if all_prefixed else ""
+            strip_root_dir = next(iter(top_dirs)) if all_prefixed else ""
+
+            for dname in dir_entries:
+                d_rel = dname
+                if strip_prefix:
+                    if d_rel == strip_root_dir:
+                        continue
+                    if d_rel.startswith(strip_prefix):
+                        d_rel = d_rel[len(strip_prefix):]
+                d_rel = d_rel.strip("/")
+                if d_rel and not d_rel.startswith(".git") and not d_rel.startswith("__MACOSX"):
+                    extracted_dirs.add(d_rel)
 
             for rel, info in normalized:
                 if stop_evt.is_set():
                     return ("STOP", None)
                 if strip_prefix and rel.startswith(strip_prefix):
                     rel = rel[len(strip_prefix):]
-                if not rel or rel.startswith(".git"):
+                if not rel or rel.startswith(".git") or rel.startswith("__MACOSX"):
                     continue
 
                 if info.compress_type == 99:
@@ -742,6 +820,17 @@ def _fetch_and_unlock_in_memory(
     except Exception:
         pass
     ws_real = os.path.realpath(session_dir)
+    os.makedirs(os.path.join(ws_real, ".tmp"), mode=0o700, exist_ok=True)
+
+    for d_rel in sorted(extracted_dirs):
+        dest_dir = os.path.realpath(os.path.join(ws_real, d_rel))
+        if not dest_dir.startswith(ws_real + os.sep) and dest_dir != ws_real:
+            continue
+        os.makedirs(dest_dir, mode=0o700, exist_ok=True)
+        try:
+            os.chmod(dest_dir, 0o700)
+        except Exception:
+            pass
 
     has_req_inside = any(os.path.basename(k).lower() == "requirements.txt" for k in extracted_files)
     if not has_req_inside and root_req_bytes is not None:
@@ -757,7 +846,7 @@ def _fetch_and_unlock_in_memory(
         if not dest_path.startswith(ws_real + os.sep) and dest_path != ws_real:
             continue
         os.makedirs(os.path.dirname(dest_path), mode=0o700, exist_ok=True)
-        with open(dest_path, "wb") as dst:
+        with _orig_builtins_open(dest_path, "wb") as dst:
             dst.write(data)
         try:
             os.chmod(dest_path, 0o600)
@@ -766,7 +855,9 @@ def _fetch_and_unlock_in_memory(
 
     if has_saved_accounts:
         try:
-            with open(saved_accounts_path, "rb") as rf, open(os.path.join(ws_real, "accounts.json"), "wb") as wf:
+            with _orig_builtins_open(saved_accounts_path, "rb") as rf, _orig_builtins_open(
+                os.path.join(ws_real, "accounts.json"), "wb"
+            ) as wf:
                 wf.write(rf.read())
             os.chmod(os.path.join(ws_real, "accounts.json"), 0o600)
         except Exception:
@@ -923,14 +1014,24 @@ def _check_and_install_requirements(
 
 
 def _find_entry_script(workspace_dir: str):
-    for preferred in ("main3.py", "main.py"):
+    preferred_names = ("main3.py", "main.py", "app.py", "run.py", "start.py", "bot.py")
+    for preferred in preferred_names:
         candidate = os.path.join(workspace_dir, preferred)
-        if os.path.exists(candidate):
+        if os.path.isfile(candidate):
             return candidate
-    for root, _, files in os.walk(workspace_dir):
+    matches = []
+    for root, dirs, files in os.walk(workspace_dir):
+        dirs[:] = sorted(d for d in dirs if d not in ("__pycache__", ".git", ".tmp", "__MACOSX"))
+        rel_root = os.path.relpath(root, workspace_dir)
+        depth = 0 if rel_root == "." else rel_root.count(os.sep) + 1
         for fname in sorted(files):
-            if fname.endswith(".py") and not fname.endswith("_pb2.py") and fname != "__init__.py":
-                return os.path.join(root, fname)
+            if not fname.endswith(".py") or fname.endswith("_pb2.py") or fname == "__init__.py":
+                continue
+            rank = preferred_names.index(fname) if fname in preferred_names else len(preferred_names)
+            matches.append((rank, depth, os.path.join(root, fname)))
+    if matches:
+        matches.sort(key=lambda item: (item[0], item[1], item[2]))
+        return matches[0][2]
     return None
 
 
@@ -1287,6 +1388,40 @@ def _install_io_hooks(stdin_q: queue.Queue, stop_evt: threading.Event, token: in
             return prev
         return _orig_signal_fn(signalnum, handler)
 
+    def _hooked_open(
+        file,
+        mode="r",
+        buffering=-1,
+        encoding=None,
+        errors=None,
+        newline=None,
+        closefd=True,
+        opener=None,
+    ):
+        if (
+            _SESSION_ROOT_REAL
+            and isinstance(file, (str, bytes, os.PathLike))
+            and isinstance(mode, str)
+            and any(ch in mode for ch in ("w", "a", "x"))
+        ):
+            try:
+                f_str = os.fsdecode(file)
+                if f_str:
+                    abs_target = os.path.realpath(os.path.abspath(f_str))
+                    parent = os.path.dirname(abs_target)
+                    if parent and (
+                        abs_target.startswith(_SESSION_ROOT_REAL + os.sep)
+                        or abs_target == _SESSION_ROOT_REAL
+                    ):
+                        os.makedirs(parent, mode=0o700, exist_ok=True)
+            except Exception:
+                pass
+        return _orig_builtins_open(
+            file, mode, buffering, encoding, errors, newline, closefd, opener
+        )
+
+    builtins.open = _hooked_open
+    io.open = _hooked_open
     socket.getaddrinfo = _hooked_getaddrinfo
     urllib.request.urlopen = _hooked_urlopen
     signal.signal = _hooked_signal
@@ -1294,6 +1429,8 @@ def _install_io_hooks(stdin_q: queue.Queue, stop_evt: threading.Event, token: in
 
 
 def _restore_io_hooks():
+    builtins.open = _orig_builtins_open
+    io.open = _orig_io_open
     sys.stdout = _orig_stdout
     sys.stderr = _orig_stderr
     sys.stdin = _orig_stdin
@@ -1341,20 +1478,15 @@ def start_session(
     callback,
     state_dir: str = "",
 ):
-    global _runner_thread, _active_session_token, _active_stop_event, _active_stdin_queue, _callback_ref
+    global _runner_thread, _active_session_token, _active_stop_event, _active_stdin_queue, _callback_ref, _SESSION_ROOT_REAL
 
     local_stop = threading.Event()
     local_stdin = queue.Queue()
     tok = int(session_token)
     effective_state_dir = state_dir or workspace_dir
+    entry_dir = None
 
-    _SENSITIVE_PATHS.clear()
-    for p in (workspace_dir, extra_pkgs_dir, effective_state_dir):
-        if p:
-            _SENSITIVE_PATHS.append(p)
-            rp = os.path.realpath(p)
-            if rp and rp != p:
-                _SENSITIVE_PATHS.append(rp)
+    _register_sensitive_paths(workspace_dir, extra_pkgs_dir, effective_state_dir)
 
     with _runner_lock:
         _active_session_token = tok
@@ -1441,7 +1573,45 @@ def start_session(
             _emit_state("ERROR", "Runtime missing", tok)
             return
 
-        os.chdir(workspace_dir)
+        ws_real = os.path.realpath(workspace_dir)
+        entry_dir = os.path.dirname(os.path.realpath(entry_script))
+        tmp_dir = os.path.join(ws_real, ".tmp")
+        os.makedirs(tmp_dir, mode=0o700, exist_ok=True)
+        _SESSION_ROOT_REAL = ws_real
+
+        _register_sensitive_paths(
+            entry_dir,
+            workspace_dir,
+            ws_real,
+            tmp_dir,
+            extra_pkgs_dir,
+            effective_state_dir,
+            os.path.dirname(ws_real),
+        )
+
+        if entry_dir != ws_real:
+            ws_accounts = os.path.join(ws_real, "accounts.json")
+            entry_accounts = os.path.join(entry_dir, "accounts.json")
+            if os.path.isfile(ws_accounts) and not os.path.isfile(entry_accounts):
+                try:
+                    with _orig_builtins_open(ws_accounts, "rb") as rf, _orig_builtins_open(
+                        entry_accounts, "wb"
+                    ) as wf:
+                        wf.write(rf.read())
+                    os.chmod(entry_accounts, 0o600)
+                except Exception:
+                    pass
+
+        os.environ["HOME"] = entry_dir
+        os.environ["PWD"] = entry_dir
+        os.environ["TMPDIR"] = tmp_dir
+        os.environ["TEMP"] = tmp_dir
+        os.environ["TMP"] = tmp_dir
+        tempfile.tempdir = tmp_dir
+        os.chdir(entry_dir)
+        importlib.invalidate_caches()
+        _install_process_hooks(entry_dir, extra_pkgs_dir, local_stop, tok)
+
         current_args = [entry_script]
         if extra_args:
             for item in extra_args:
@@ -1461,9 +1631,12 @@ def start_session(
 
         while not local_stop.is_set() and tok == _active_session_token:
             sys.argv = list(current_args)
-            if workspace_dir not in sys.path:
-                sys.path.insert(0, workspace_dir)
-            os.chdir(workspace_dir)
+            for p_dir in (extra_pkgs_dir, ws_real, entry_dir):
+                if p_dir:
+                    while p_dir in sys.path:
+                        sys.path.remove(p_dir)
+                    sys.path.insert(0, p_dir)
+            os.chdir(entry_dir)
 
             try:
                 runpy.run_path(entry_script, run_name="__main__")
@@ -1504,8 +1677,25 @@ def start_session(
             if is_owner:
                 _runner_thread = None
         if is_owner:
+            _SESSION_ROOT_REAL = ""
+            tempfile.tempdir = _orig_tempfile_dir
+            for env_k, orig_v in (
+                ("HOME", _orig_env_home),
+                ("PWD", _orig_env_pwd),
+                ("TMPDIR", _orig_env_tmpdir),
+                ("TEMP", _orig_env_temp),
+                ("TMP", _orig_env_tmp),
+            ):
+                if orig_v is None:
+                    os.environ.pop(env_k, None)
+                else:
+                    os.environ[env_k] = orig_v
             _restore_io_hooks()
-            _wipe_ephemeral_session(workspace_dir, effective_state_dir)
+            _wipe_ephemeral_session(
+                workspace_dir,
+                effective_state_dir,
+                extra_sync_dirs=[entry_dir] if entry_dir else None,
+            )
 
 
 def run_shell_command(workspace_dir: str, command: str, callback) -> str:
