@@ -95,6 +95,26 @@ jobs:
             exit 1
           fi
 
+      - name: Prepare google-services.json
+        shell: bash
+        env:
+          GOOGLE_SERVICES_JSON: ${{ secrets.GOOGLE_SERVICES_JSON }}
+        run: |
+          if [ ! -f "app/google-services.json" ]; then
+            if [ -n "${GOOGLE_SERVICES_JSON}" ]; then
+              FIRST_CHAR=$(printf '%s' "${GOOGLE_SERVICES_JSON}" | sed 's/^[[:space:]]*//' | cut -c1)
+              if [ "$FIRST_CHAR" = "{" ]; then
+                printf '%s\n' "${GOOGLE_SERVICES_JSON}" > app/google-services.json
+              else
+                printf '%s' "${GOOGLE_SERVICES_JSON}" | tr -d '[:space:]' | base64 -d > app/google-services.json
+              fi
+              echo "Restored app/google-services.json from GOOGLE_SERVICES_JSON secret."
+            else
+              echo "::error::app/google-services.json is missing. Add it to your repository under app/google-services.json or set the GOOGLE_SERVICES_JSON repository secret in GitHub Settings -> Secrets and variables -> Actions."
+              exit 1
+            fi
+          fi
+
       - name: Build debug APK
         shell: bash
         run: gradle :app:assembleDebug --no-daemon --no-configuration-cache --console=plain
