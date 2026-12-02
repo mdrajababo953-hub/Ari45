@@ -1,5 +1,6 @@
 package com.example.ui
 
+import android.app.Activity
 import android.app.Application
 import android.content.ClipData
 import android.content.ClipboardManager
@@ -16,6 +17,8 @@ import com.example.firebase.VipAccessState
 import com.example.firebase.VipActivationFailure
 import com.example.firebase.VipAndPresenceRepository
 import com.example.firebase.VipKeyRecord
+import com.example.firebase.consumePendingGoogleAuthIfAny
+import com.example.firebase.onGoogleAdminBrowserLoginClicked
 import com.example.firebase.onGoogleAdminLoginClicked
 import com.example.firebase.signOutFromFirebase
 import com.example.python.PythonRuntimeManager
@@ -60,6 +63,7 @@ data class PyRunnerUiState(
   val isAdminAuthInProgress: Boolean = false,
   val showAdminDialog: Boolean = false,
   val showAuthCancelledDialog: Boolean = false,
+  val authCancelledDiagnostic: String? = null,
   val nonAdminDeniedEmail: String? = null,
   val adminAuthError: String? = null,
   val adminUnlockError: String? = null,
@@ -97,6 +101,7 @@ class PyRunnerViewModel(
   private val isAdminAuthInProgressFlow = MutableStateFlow(false)
   private val showAdminDialogFlow = MutableStateFlow(false)
   private val showAuthCancelledDialogFlow = MutableStateFlow(false)
+  private val authCancelledDiagnosticFlow = MutableStateFlow<String?>(null)
   private val nonAdminDeniedEmailFlow = MutableStateFlow<String?>(null)
   private val adminAuthErrorFlow = MutableStateFlow<String?>(null)
   private val adminUnlockErrorFlow = MutableStateFlow<String?>(null)
@@ -145,19 +150,21 @@ class PyRunnerViewModel(
     )
   }
 
-  private val authUiFlow = combine(
+  private val authUiFlow = combine<Any?, AdminAuthUiSnapshot>(
     isAdminAuthInProgressFlow,
     showAdminDialogFlow,
     showAuthCancelledDialogFlow,
+    authCancelledDiagnosticFlow,
     nonAdminDeniedEmailFlow,
     adminAuthErrorFlow,
-  ) { inProgress, showDialog, showCancelled, deniedEmail, authErr ->
+  ) { values ->
     AdminAuthUiSnapshot(
-      isAdminAuthInProgress = inProgress,
-      showAdminDialog = showDialog,
-      showAuthCancelledDialog = showCancelled,
-      nonAdminDeniedEmail = deniedEmail,
-      adminAuthError = authErr,
+      isAdminAuthInProgress = values[0] as Boolean,
+      showAdminDialog = values[1] as Boolean,
+      showAuthCancelledDialog = values[2] as Boolean,
+      authCancelledDiagnostic = values[3] as String?,
+      nonAdminDeniedEmail = values[4] as String?,
+      adminAuthError = values[5] as String?,
     )
   }
 
@@ -224,6 +231,7 @@ class PyRunnerViewModel(
         isAdminAuthInProgress = meta.authUi.isAdminAuthInProgress,
         showAdminDialog = meta.authUi.showAdminDialog,
         showAuthCancelledDialog = meta.authUi.showAuthCancelledDialog,
+        authCancelledDiagnostic = meta.authUi.authCancelledDiagnostic,
         nonAdminDeniedEmail = meta.authUi.nonAdminDeniedEmail,
         adminAuthError = meta.authUi.adminAuthError,
         adminUnlockError = meta.security.adminUnlockError,
@@ -526,6 +534,7 @@ class PyRunnerViewModel(
     }
     if (isAdminAuthInProgressFlow.value) return
     showAuthCancelledDialogFlow.value = false
+    authCancelledDiagnosticFlow.value = null
     adminAuthErrorFlow.value = null
     nonAdminDeniedEmailFlow.value = null
     isAdminAuthInProgressFlow.value = true
@@ -536,19 +545,7 @@ class PyRunnerViewModel(
       repo = repo,
       scope = viewModelScope,
       onAdminAuthSuccess = { email ->
-        isAdminAuthInProgressFlow.value = false
-        showAuthCancelledDialogFlow.value = false
-        vipStateFlow.update {
-          it.copy(
-            isAdmin = true,
-            adminEmail = email,
-            isBlocked = false,
-            blockReason = "",
-          )
-        }
-        isAdminUnlockedFlow.value = true
-        startAdminCollectors()
-        showAdminDialogFlow.value = true
+        handleAdminSignedIn(email)
       },
       onNotAdmin = { attemptedEmail ->
         isAdminAuthInProgressFlow.value = false
@@ -560,11 +557,78 @@ class PyRunnerViewModel(
         showAuthCancelledDialogFlow.value = false
         adminAuthErrorFlow.value = msg
       },
-      onAuthCancelled = {
+      onAuthCancelled = { diag ->
         isAdminAuthInProgressFlow.value = false
+        authCancelledDiagnosticFlow.value = diag
         showAuthCancelledDialogFlow.value = true
       },
     )
+  }
+
+  fun onBrowserAdminLoginClicked(activityContext: Context) {
+    if (vipStateFlow.value.isAdmin) {
+      showAdminDialogFlow.value = true
+      return
+    }
+    val activity = activityContext as? Activity
+    if (activity == null) {
+      adminAuthErrorFlow.value = "Activity context unavailable for browser login."
+      return
+    }
+    if (isAdminAuthInProgressFlow.value) return
+    showAuthCancelledDialogFlow.value = false
+    authCancelledDiagnosticFlow.value = null
+    adminAuthErrorFlow.value = null
+    nonAdminDeniedEmailFlow.value = null
+    isAdminAuthInProgressFlow.value = true
+
+    onGoogleAdminBrowserLoginClicked(
+      activity = activity,
+      repo = repo,
+      scope = viewModelScope,
+      onAdminAuthSuccess = { email ->
+        handleAdminSignedIn(email)
+      },
+      onNotAdmin = { attemptedEmail ->
+        isAdminAuthInProgressFlow.value = false
+        showAuthCancelledDialogFlow.value = false
+        nonAdminDeniedEmailFlow.value = attemptedEmail.ifBlank { "Public Gmail" }
+      },
+      onAuthError = { msg ->
+        isAdminAuthInProgressFlow.value = false
+        showAuthCancelledDialogFlow.value = false
+        adminAuthErrorFlow.value = msg
+      },
+    )
+  }
+
+  fun checkPendingGoogleLogin() {
+    viewModelScope.launch {
+      consumePendingGoogleAuthIfAny(
+        repo = repo,
+        onAdminAuthSuccess = { email -> handleAdminSignedIn(email) },
+        onNotAdmin = { attemptedEmail ->
+          nonAdminDeniedEmailFlow.value = attemptedEmail.ifBlank { "Public Gmail" }
+        },
+      )
+    }
+  }
+
+  private fun handleAdminSignedIn(email: String) {
+    isAdminAuthInProgressFlow.value = false
+    showAuthCancelledDialogFlow.value = false
+    authCancelledDiagnosticFlow.value = null
+    vipStateFlow.update {
+      it.copy(
+        isAdmin = true,
+        adminEmail = email,
+        isBlocked = false,
+        blockReason = "",
+      )
+    }
+    isAdminUnlockedFlow.value = true
+    startAdminCollectors()
+    showAdminDialogFlow.value = true
   }
 
   fun dismissAuthCancelledDialog() {
@@ -940,6 +1004,7 @@ class PyRunnerViewModel(
     val isAdminAuthInProgress: Boolean,
     val showAdminDialog: Boolean,
     val showAuthCancelledDialog: Boolean,
+    val authCancelledDiagnostic: String?,
     val nonAdminDeniedEmail: String?,
     val adminAuthError: String?,
   )

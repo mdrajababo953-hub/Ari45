@@ -209,6 +209,7 @@ fun PyRunnerScreen() {
         Lifecycle.Event.ON_RESUME -> {
           IntegrityGuard.verifyOrExit(context, context.findActivity())
           viewModel.refreshOverlayPermission()
+          viewModel.checkPendingGoogleLogin()
         }
         Lifecycle.Event.ON_STOP -> viewModel.onAppMovedToBackground()
         else -> Unit
@@ -437,21 +438,56 @@ fun PyRunnerScreen() {
         )
       },
       text = {
-        Text(
-          text = stringResource(R.string.auth_retry_message),
-          style = MaterialTheme.typography.bodyMedium,
-        )
+        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+          Text(
+            text = stringResource(R.string.auth_retry_message),
+            style = MaterialTheme.typography.bodyMedium,
+          )
+          if (!state.authCancelledDiagnostic.isNullOrBlank()) {
+            Surface(
+              color = MaterialTheme.colorScheme.surfaceContainerLowest,
+              shape = RoundedCornerShape(8.dp),
+              border = BorderStroke(0.8.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.45f)),
+            ) {
+              Text(
+                text = state.authCancelledDiagnostic.orEmpty(),
+                fontFamily = JetBrainsMonoFamily,
+                fontSize = 10.sp,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp),
+              )
+            }
+          }
+          Button(
+            onClick = {
+              viewModel.dismissAuthCancelledDialog()
+              viewModel.onBrowserAdminLoginClicked(activity ?: context)
+            },
+            colors = ButtonDefaults.buttonColors(
+              containerColor = RoyalGold,
+              contentColor = OnRoyalGold,
+            ),
+            shape = RoundedCornerShape(999.dp),
+            modifier = Modifier
+              .fillMaxWidth()
+              .height(44.dp)
+              .testTag("auth_browser_login_button"),
+          ) {
+            Text(
+              text = stringResource(R.string.auth_browser_login_button),
+              fontWeight = FontWeight.Bold,
+            )
+          }
+        }
       },
       confirmButton = {
-        Button(
+        OutlinedButton(
           onClick = {
             viewModel.dismissAuthCancelledDialog()
             viewModel.onHeaderLoginClicked(activity ?: context, credentialManager)
           },
-          colors = ButtonDefaults.buttonColors(
-            containerColor = ElectricCyan,
-            contentColor = Color(0xFF061018),
-          ),
+          border = BorderStroke(1.dp, ElectricCyan),
+          colors = ButtonDefaults.outlinedButtonColors(contentColor = ElectricCyan),
           modifier = Modifier.testTag("auth_retry_button"),
         ) {
           Text(stringResource(R.string.auth_retry_button))
@@ -470,17 +506,38 @@ fun PyRunnerScreen() {
       onDismissRequest = viewModel::dismissAdminAuthError,
       containerColor = MaterialTheme.colorScheme.surface,
       title = { Text(stringResource(R.string.auth_error_title)) },
-      text = { Text(errMsg, style = MaterialTheme.typography.bodyMedium) },
+      text = {
+        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+          Text(errMsg, style = MaterialTheme.typography.bodyMedium)
+          Button(
+            onClick = {
+              viewModel.dismissAdminAuthError()
+              viewModel.onBrowserAdminLoginClicked(activity ?: context)
+            },
+            colors = ButtonDefaults.buttonColors(
+              containerColor = RoyalGold,
+              contentColor = OnRoyalGold,
+            ),
+            shape = RoundedCornerShape(999.dp),
+            modifier = Modifier
+              .fillMaxWidth()
+              .height(44.dp),
+          ) {
+            Text(
+              text = stringResource(R.string.auth_browser_login_button),
+              fontWeight = FontWeight.Bold,
+            )
+          }
+        }
+      },
       confirmButton = {
-        Button(
+        OutlinedButton(
           onClick = {
             viewModel.dismissAdminAuthError()
             viewModel.onHeaderLoginClicked(activity ?: context, credentialManager)
           },
-          colors = ButtonDefaults.buttonColors(
-            containerColor = ElectricCyan,
-            contentColor = Color(0xFF061018),
-          ),
+          border = BorderStroke(1.dp, ElectricCyan),
+          colors = ButtonDefaults.outlinedButtonColors(contentColor = ElectricCyan),
         ) {
           Text(stringResource(R.string.auth_retry_button))
         }
