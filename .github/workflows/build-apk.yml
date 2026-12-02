@@ -51,8 +51,11 @@ jobs:
         shell: bash
         run: |
           SDK_DIR="${ANDROID_HOME:-${ANDROID_SDK_ROOT}}"
-          if [ -n "$SDK_DIR" ] && [ -x "$SDK_DIR/cmdline-tools/latest/bin/sdkmanager" ]; then
-            yes | "$SDK_DIR/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null 2>&1 || true
+          if [ -n "$SDK_DIR" ]; then
+            SDKMANAGER_BIN=$(find "$SDK_DIR/cmdline-tools" -maxdepth 3 -type f -name "sdkmanager" 2>/dev/null | head -n 1 || true)
+            if [ -n "$SDKMANAGER_BIN" ] && [ -x "$SDKMANAGER_BIN" ]; then
+              yes | "$SDKMANAGER_BIN" --licenses >/dev/null 2>&1 || true
+            fi
           fi
 
       - name: Set up Gradle 9.3.1
@@ -61,9 +64,12 @@ jobs:
           gradle-version: '9.3.1'
           cache-disabled: true
 
-      - name: Create temporary debug keystore
+      - name: Prepare debug keystore
         shell: bash
         run: |
+          if [ ! -f "./debug.keystore" ] && [ -f "./debug.keystore.base64" ]; then
+            base64 -d ./debug.keystore.base64 > ./debug.keystore || rm -f ./debug.keystore
+          fi
           if [ ! -f "./debug.keystore" ]; then
             KEYTOOL_BIN="${JAVA_HOME}/bin/keytool"
             if [ ! -x "$KEYTOOL_BIN" ]; then
@@ -85,13 +91,13 @@ jobs:
               }
           fi
           if [ ! -f "./debug.keystore" ]; then
-            echo "::error::Temporary ./debug.keystore does not exist after generation step."
+            echo "::error::./debug.keystore does not exist after keystore preparation step."
             exit 1
           fi
 
       - name: Build debug APK
         shell: bash
-        run: gradle :app:assembleDebug --stacktrace --no-daemon
+        run: gradle :app:assembleDebug --no-daemon --no-configuration-cache --console=plain
 
       - name: Verify debug APK output
         shell: bash

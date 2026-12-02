@@ -313,7 +313,7 @@ class PyRunnerViewModel(
           vipStateFlow.update {
             it.copy(
               isBlocked = blockedNow,
-              blockReason = if (blockedNow) record?.reason.orEmpty() else "",
+              blockReason = if (blockedNow) record.reason else "",
             )
           }
           if (blockedNow && PythonRuntimeManager.isSessionActive()) {

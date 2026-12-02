@@ -55,6 +55,8 @@ import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.KeyboardReturn
+import androidx.compose.material.icons.automirrored.filled.Login
 import androidx.compose.material.icons.automirrored.filled.OpenInNew
 import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.AdminPanelSettings
@@ -64,9 +66,7 @@ import androidx.compose.material.icons.filled.Campaign
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.CleaningServices
 import androidx.compose.material.icons.filled.ContentCopy
-import androidx.compose.material.icons.filled.KeyboardReturn
 import androidx.compose.material.icons.filled.Link
-import androidx.compose.material.icons.filled.Login
 import androidx.compose.material.icons.filled.People
 import androidx.compose.material.icons.filled.PersonRemove
 import androidx.compose.material.icons.filled.PictureInPictureAlt
@@ -989,7 +989,7 @@ private fun CyberHeaderStrip(
               )
             } else {
               Icon(
-                imageVector = if (isAdmin) Icons.Default.AdminPanelSettings else Icons.Default.Login,
+                imageVector = if (isAdmin) Icons.Default.AdminPanelSettings else Icons.AutoMirrored.Filled.Login,
                 contentDescription = stringResource(
                   if (isAdmin) R.string.cd_admin_panel else R.string.cd_admin_login,
                 ),
@@ -1217,7 +1217,7 @@ private fun VipUltraCommandDeck(
         )
         VipMacroPill(
           label = stringResource(R.string.quick_enter),
-          icon = Icons.Default.KeyboardReturn,
+          icon = Icons.AutoMirrored.Filled.KeyboardReturn,
           enabled = isRunningOrInstalling,
           onClick = { onQuickInput("") },
         )

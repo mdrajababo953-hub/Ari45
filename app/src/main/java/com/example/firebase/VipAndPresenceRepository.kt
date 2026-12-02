@@ -168,7 +168,7 @@ class VipAndPresenceRepository(
       null
     }
     val isBlocked = blockedRecord?.blocked == true && !isAdmin
-    val blockReason = if (isBlocked) blockedRecord?.reason.orEmpty() else ""
+    val blockReason = if (isBlocked) blockedRecord.reason else ""
 
     val probeResult = probeServerTimeAndDeviceProfile(deviceId, deviceName)
     val (profile, serverNowMs) = probeResult.getOrElse { err ->
