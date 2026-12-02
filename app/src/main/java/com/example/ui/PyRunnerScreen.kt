@@ -2,6 +2,7 @@ package com.example.ui
 
 import android.Manifest
 import android.app.Activity
+import android.app.Application
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
@@ -56,29 +57,36 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.OpenInNew
 import androidx.compose.material.icons.automirrored.filled.Send
+import androidx.compose.material.icons.filled.AdminPanelSettings
 import androidx.compose.material.icons.filled.ArrowDownward
+import androidx.compose.material.icons.filled.Block
+import androidx.compose.material.icons.filled.Campaign
 import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.CleaningServices
 import androidx.compose.material.icons.filled.ContentCopy
-import androidx.compose.material.icons.filled.ErrorOutline
-import androidx.compose.material.icons.filled.Key
+import androidx.compose.material.icons.filled.KeyboardReturn
 import androidx.compose.material.icons.filled.Link
+import androidx.compose.material.icons.filled.Login
+import androidx.compose.material.icons.filled.People
 import androidx.compose.material.icons.filled.PersonRemove
 import androidx.compose.material.icons.filled.PictureInPictureAlt
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.RocketLaunch
+import androidx.compose.material.icons.filled.Shield
 import androidx.compose.material.icons.filled.Stop
-import androidx.compose.material.icons.filled.VerifiedUser
+import androidx.compose.material.icons.filled.Timer
+import androidx.compose.material.icons.filled.WarningAmber
 import androidx.compose.material.icons.filled.WorkspacePremium
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.IconButtonDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SmallFloatingActionButton
 import androidx.compose.material3.Surface
@@ -123,18 +131,24 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.core.content.ContextCompat
+import androidx.credentials.CredentialManager
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
+import androidx.lifecycle.viewmodel.initializer
+import androidx.lifecycle.viewmodel.viewModelFactory
 import com.example.R
+import com.example.firebase.VipAndPresenceRepository
 import com.example.python.IntegrityGuard
 import com.example.python.RunnerStatus
 import com.example.python.TerminalLine
 import com.example.ui.theme.CyberViolet
 import com.example.ui.theme.DeepGoldSurface
 import com.example.ui.theme.ElectricCyan
+import com.example.ui.theme.ImperialGoldBright
+import com.example.ui.theme.ImperialObsidian
 import com.example.ui.theme.JetBrainsMonoFamily
 import com.example.ui.theme.NeonEmerald
 import com.example.ui.theme.NeonMagenta
@@ -143,14 +157,28 @@ import com.example.ui.theme.RoyalAmber
 import com.example.ui.theme.RoyalGold
 import com.example.ui.theme.SignalAmber
 import com.example.ui.theme.SignalCrimson
+import com.google.firebase.firestore.FirebaseFirestore
 import kotlinx.coroutines.launch
 
 @Composable
-fun PyRunnerScreen(
-  viewModel: PyRunnerViewModel = viewModel(),
-) {
-  val state by viewModel.uiState.collectAsStateWithLifecycle()
+fun PyRunnerScreen() {
   val context = LocalContext.current
+  val application = context.applicationContext as Application
+  val credentialManager = remember(context) { CredentialManager.create(context) }
+  val viewModel: PyRunnerViewModel = viewModel(
+    factory = viewModelFactory {
+      initializer {
+        val dbId = application.getString(R.string.firestore_database_id)
+        val firestore = FirebaseFirestore.getInstance(dbId)
+        PyRunnerViewModel(
+          app = application,
+          repo = VipAndPresenceRepository(db = firestore),
+        )
+      }
+    },
+  )
+
+  val state by viewModel.uiState.collectAsStateWithLifecycle()
   val lifecycleOwner = LocalLifecycleOwner.current
   val imeBottomPx = WindowInsets.ime.getBottom(LocalDensity.current)
 
@@ -240,8 +268,14 @@ fun PyRunnerScreen(
     label = "orbBreath",
   )
 
+  val isVip = state.vipState.vipActive
+
   val neonEdgeBrush = Brush.linearGradient(
-    colors = listOf(ElectricCyan, NeonEmerald, CyberViolet, NeonMagenta, ElectricCyan),
+    colors = if (isVip) {
+      listOf(RoyalGold, ImperialGoldBright, RoyalAmber, NeonEmerald, RoyalGold)
+    } else {
+      listOf(ElectricCyan, NeonEmerald, CyberViolet, NeonMagenta, ElectricCyan)
+    },
     start = Offset(glowPhase, 0f),
     end = Offset(glowPhase + 620f, 620f),
   )
@@ -291,20 +325,127 @@ fun PyRunnerScreen(
 
   if (showVipDialog) {
     VipAccessDialog(
+      vipState = state.vipState,
+      vipErrorMessage = state.vipErrorMessage,
       rgbSweepBrush = rgbSweepBrush,
       rgbAngle = rgbAngle,
-      onDismiss = { showVipDialog = false },
+      onClearError = viewModel::clearVipError,
+      onActivateKey = viewModel::activateVipKey,
+      onDismiss = {
+        viewModel.clearVipError()
+        showVipDialog = false
+      },
+    )
+  }
+
+  if (state.showAdminDialog && state.vipState.isAdmin) {
+    AdminControlCenterDialog(
+      isUnlocked = state.isAdminPanelUnlocked,
+      vipState = state.vipState,
+      unlockError = state.adminUnlockError,
+      lockoutSeconds = state.adminLockoutSeconds,
+      liveUserCount = state.liveUserCount,
+      adminKeys = state.adminKeys,
+      adminOnlineDevices = state.adminOnlineDevices,
+      adminBlockedDevices = state.adminBlockedDevices,
+      globalConfig = state.globalConfig,
+      adminNotice = state.adminNotice,
+      rgbSweepBrush = rgbSweepBrush,
+      rgbAngle = rgbAngle,
+      onClearUnlockError = viewModel::clearAdminUnlockError,
+      onUnlock = viewModel::unlockAdminPanel,
+      onLockPanel = viewModel::lockAdminPanel,
+      onSignOutAdmin = { viewModel.signOutAdmin(credentialManager) },
+      onCreateKey = viewModel::adminCreateKey,
+      onBulkCreateKeys = viewModel::adminBulkCreateKeys,
+      onToggleKey = viewModel::adminToggleKey,
+      onDeleteKey = viewModel::adminDeleteKey,
+      onRevokeDeviceVip = viewModel::adminRevokeDeviceVip,
+      onBlockDevice = viewModel::adminBlockDevice,
+      onUnblockDevice = viewModel::adminUnblockDevice,
+      onReconcileLiveCount = viewModel::adminReconcileLiveCountNow,
+      onUpdateGlobalConfig = viewModel::adminUpdateGlobalConfig,
+      onDismiss = viewModel::closeAdminDialog,
+    )
+  }
+
+  state.nonAdminDeniedEmail?.let { deniedEmail ->
+    AlertDialog(
+      onDismissRequest = viewModel::dismissNonAdminDialog,
+      containerColor = MaterialTheme.colorScheme.surface,
+      titleContentColor = SignalCrimson,
+      textContentColor = MaterialTheme.colorScheme.onSurfaceVariant,
+      icon = {
+        Icon(
+          imageVector = Icons.Default.Block,
+          contentDescription = null,
+          tint = SignalCrimson,
+          modifier = Modifier.size(30.dp),
+        )
+      },
+      title = {
+        Text(
+          text = stringResource(R.string.non_admin_title),
+          style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
+        )
+      },
+      text = {
+        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+          Text(
+            text = stringResource(R.string.non_admin_message),
+            style = MaterialTheme.typography.bodyMedium,
+          )
+          Surface(
+            color = SignalCrimson.copy(alpha = 0.12f),
+            shape = RoundedCornerShape(10.dp),
+            border = BorderStroke(1.dp, SignalCrimson.copy(alpha = 0.4f)),
+          ) {
+            Text(
+              text = deniedEmail,
+              fontFamily = JetBrainsMonoFamily,
+              fontSize = 11.5.sp,
+              color = SignalCrimson,
+              modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+            )
+          }
+        }
+      },
+      confirmButton = {
+        Button(
+          onClick = viewModel::dismissNonAdminDialog,
+          colors = ButtonDefaults.buttonColors(
+            containerColor = SignalCrimson,
+            contentColor = Color.White,
+          ),
+        ) {
+          Text(stringResource(R.string.non_admin_ok))
+        }
+      },
+    )
+  }
+
+  state.adminAuthError?.let { errMsg ->
+    AlertDialog(
+      onDismissRequest = viewModel::dismissAdminAuthError,
+      containerColor = MaterialTheme.colorScheme.surface,
+      title = { Text("Google Login") },
+      text = { Text(errMsg, style = MaterialTheme.typography.bodyMedium) },
+      confirmButton = {
+        TextButton(onClick = viewModel::dismissAdminAuthError) {
+          Text(stringResource(R.string.vip_close_button))
+        }
+      },
     )
   }
 
   Scaffold(
     modifier = Modifier.fillMaxSize(),
-    containerColor = MaterialTheme.colorScheme.background,
+    containerColor = if (isVip) ImperialObsidian else MaterialTheme.colorScheme.background,
     contentWindowInsets = WindowInsets.safeDrawing,
   ) { innerPadding ->
     Box(
       modifier = Modifier
-        .fillMaxSize()
+        .fillMaxSize(),
     ) {
       Image(
         painter = painterResource(R.drawable.img_cyber_backdrop_1795872181792),
@@ -312,7 +453,7 @@ fun PyRunnerScreen(
         contentScale = ContentScale.Crop,
         modifier = Modifier
           .fillMaxSize()
-          .alpha(0.32f),
+          .alpha(if (isVip) 0.24f else 0.32f),
       )
 
       BoxWithConstraints(
@@ -320,25 +461,41 @@ fun PyRunnerScreen(
           .fillMaxSize()
           .background(
             Brush.radialGradient(
-              colors = listOf(
-                ElectricCyan.copy(alpha = orbBreath),
-                CyberViolet.copy(alpha = orbBreath * 0.65f),
-                Color.Transparent,
-              ),
+              colors = if (isVip) {
+                listOf(
+                  RoyalGold.copy(alpha = orbBreath * 1.15f),
+                  RoyalAmber.copy(alpha = orbBreath * 0.7f),
+                  Color.Transparent,
+                )
+              } else {
+                listOf(
+                  ElectricCyan.copy(alpha = orbBreath),
+                  CyberViolet.copy(alpha = orbBreath * 0.65f),
+                  Color.Transparent,
+                )
+              },
               center = Offset(180f, 160f),
               radius = 950f,
-            )
+            ),
           )
           .background(
             Brush.radialGradient(
-              colors = listOf(
-                NeonEmerald.copy(alpha = orbBreath * 0.7f),
-                NeonMagenta.copy(alpha = orbBreath * 0.4f),
-                Color.Transparent,
-              ),
+              colors = if (isVip) {
+                listOf(
+                  NeonEmerald.copy(alpha = orbBreath * 0.55f),
+                  RoyalGold.copy(alpha = orbBreath * 0.45f),
+                  Color.Transparent,
+                )
+              } else {
+                listOf(
+                  NeonEmerald.copy(alpha = orbBreath * 0.7f),
+                  NeonMagenta.copy(alpha = orbBreath * 0.4f),
+                  Color.Transparent,
+                )
+              },
               center = Offset(900f, 1600f),
               radius = 1100f,
-            )
+            ),
           )
           .padding(innerPadding),
       ) {
@@ -350,17 +507,140 @@ fun PyRunnerScreen(
             .padding(horizontal = 10.dp, vertical = 8.dp),
           verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
+          val isDeviceBlocked = state.vipState.isBlocked && !state.vipState.isAdmin
+          val isLockedForMaintenance = state.globalConfig.maintenanceMode && !state.vipState.isAdmin
+          val launchBlocked = isDeviceBlocked || isLockedForMaintenance
+          val requiresVipGate = state.globalConfig.vipOnlyLaunch && !isVip && !state.vipState.isAdmin
+
           CyberHeaderStrip(
             state = state,
             neonBrush = neonEdgeBrush,
             rgbSweepBrush = rgbSweepBrush,
             rgbAngle = rgbAngle,
             onVipClick = { showVipDialog = true },
+            onLoginOrAdminClick = {
+              val act = context.findActivity() ?: context
+              viewModel.onHeaderLoginClicked(act, credentialManager)
+            },
           )
+
+          AnimatedVisibility(visible = state.globalConfig.announcement.isNotBlank()) {
+            Surface(
+              color = RoyalGold.copy(alpha = 0.14f),
+              shape = RoundedCornerShape(12.dp),
+              border = BorderStroke(1.dp, RoyalGold.copy(alpha = 0.45f)),
+              modifier = Modifier
+                .fillMaxWidth()
+                .testTag("global_announcement_banner"),
+            ) {
+              Row(
+                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+              ) {
+                Icon(
+                  imageVector = Icons.Default.Campaign,
+                  contentDescription = null,
+                  tint = RoyalGold,
+                  modifier = Modifier.size(16.dp),
+                )
+                Text(
+                  text = state.globalConfig.announcement,
+                  style = MaterialTheme.typography.labelMedium,
+                  color = ImperialGoldBright,
+                  maxLines = 2,
+                  overflow = TextOverflow.Ellipsis,
+                )
+              }
+            }
+          }
+
+          AnimatedVisibility(visible = isDeviceBlocked) {
+            Surface(
+              color = SignalCrimson.copy(alpha = 0.16f),
+              shape = RoundedCornerShape(12.dp),
+              border = BorderStroke(1.2.dp, SignalCrimson.copy(alpha = 0.65f)),
+              modifier = Modifier
+                .fillMaxWidth()
+                .testTag("device_blocked_banner"),
+            ) {
+              Row(
+                modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+              ) {
+                Icon(
+                  imageVector = Icons.Default.Block,
+                  contentDescription = null,
+                  tint = SignalCrimson,
+                  modifier = Modifier.size(18.dp),
+                )
+                Column {
+                  Text(
+                    text = stringResource(R.string.device_blocked_title),
+                    style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold),
+                    color = SignalCrimson,
+                  )
+                  Text(
+                    text = stringResource(R.string.device_blocked_subtitle),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                  )
+                }
+              }
+            }
+          }
+
+          AnimatedVisibility(visible = isLockedForMaintenance && !isDeviceBlocked) {
+            Surface(
+              color = SignalCrimson.copy(alpha = 0.14f),
+              shape = RoundedCornerShape(12.dp),
+              border = BorderStroke(1.dp, SignalCrimson.copy(alpha = 0.5f)),
+              modifier = Modifier.fillMaxWidth(),
+            ) {
+              Row(
+                modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+              ) {
+                Icon(
+                  imageVector = Icons.Default.WarningAmber,
+                  contentDescription = null,
+                  tint = SignalCrimson,
+                  modifier = Modifier.size(18.dp),
+                )
+                Column {
+                  Text(
+                    text = stringResource(R.string.maintenance_title),
+                    style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold),
+                    color = SignalCrimson,
+                  )
+                  Text(
+                    text = stringResource(R.string.maintenance_subtitle),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                  )
+                }
+              }
+            }
+          }
+
+          AnimatedVisibility(visible = isVip) {
+            VipUltraCommandDeck(
+              remainingSeconds = state.vipState.remainingSeconds,
+              activeKey = state.vipState.activeKey,
+              isRunningOrInstalling = state.isRunningOrInstalling,
+              neonBrush = neonEdgeBrush,
+              onQuickInput = viewModel::sendQuickInput,
+              onClearConsole = viewModel::clearConsole,
+              onFloatClick = onFloatingButtonClick,
+            )
+          }
 
           CyberTerminalStage(
             lines = state.terminalLines,
             status = state.runnerStatus,
+            isVip = isVip,
             neonBrush = neonEdgeBrush,
             imeBottomPx = imeBottomPx,
             onDeleteAccounts = viewModel::deleteAccounts,
@@ -371,14 +651,29 @@ fun PyRunnerScreen(
 
           NeonPillActionRow(
             state = state,
-            onStart = startWithPermissions,
+            isVip = isVip,
+            launchBlocked = launchBlocked,
+            onStart = {
+              if (requiresVipGate) {
+                showVipDialog = true
+              } else {
+                startWithPermissions()
+              }
+            },
             onStop = viewModel::stopSession,
-            onRestart = viewModel::restartSession,
+            onRestart = {
+              if (requiresVipGate) {
+                showVipDialog = true
+              } else {
+                viewModel.restartSession()
+              }
+            },
           )
 
           CyberCommandDock(
             value = state.commandInput,
             isRunningOrInstalling = state.isRunningOrInstalling,
+            isVip = isVip,
             neonBrush = neonEdgeBrush,
             onValueChange = viewModel::onCommandInputChange,
             onSend = viewModel::sendCurrentCommand,
@@ -523,9 +818,12 @@ private fun CyberHeaderStrip(
   rgbSweepBrush: Brush,
   rgbAngle: Float,
   onVipClick: () -> Unit,
+  onLoginOrAdminClick: () -> Unit,
 ) {
+  val isVip = state.vipState.vipActive
+  val isAdmin = state.vipState.isAdmin
   val statusColor = when (state.runnerStatus) {
-    RunnerStatus.IDLE -> ElectricCyan
+    RunnerStatus.IDLE -> if (isVip) RoyalGold else ElectricCyan
     RunnerStatus.INSTALLING -> SignalAmber
     RunnerStatus.RUNNING -> NeonEmerald
     RunnerStatus.STOPPED -> MaterialTheme.colorScheme.onSurfaceVariant
@@ -550,16 +848,20 @@ private fun CyberHeaderStrip(
   val dotAlpha = if (state.isRunningOrInstalling) pulseAlpha else 1f
 
   Surface(
-    color = MaterialTheme.colorScheme.surface.copy(alpha = 0.92f),
+    color = if (isVip) {
+      DeepGoldSurface.copy(alpha = 0.88f)
+    } else {
+      MaterialTheme.colorScheme.surface.copy(alpha = 0.92f)
+    },
     shape = RoundedCornerShape(14.dp),
     modifier = Modifier
       .fillMaxWidth()
-      .border(1.2.dp, neonBrush, RoundedCornerShape(14.dp)),
+      .border(if (isVip) 1.6.dp else 1.2.dp, neonBrush, RoundedCornerShape(14.dp)),
   ) {
     Row(
       modifier = Modifier
         .fillMaxWidth()
-        .padding(start = 10.dp, end = 8.dp, top = 4.dp, bottom = 4.dp),
+        .padding(start = 10.dp, end = 6.dp, top = 4.dp, bottom = 4.dp),
       verticalAlignment = Alignment.CenterVertically,
       horizontalArrangement = Arrangement.SpaceBetween,
     ) {
@@ -569,9 +871,9 @@ private fun CyberHeaderStrip(
       ) {
         Box(
           modifier = Modifier
-            .size(32.dp)
+            .size(34.dp)
             .clip(CircleShape)
-            .border(1.5.dp, statusColor, CircleShape),
+            .border(1.5.dp, if (isVip) RoyalGold else statusColor, CircleShape),
           contentAlignment = Alignment.Center,
         ) {
           Image(
@@ -582,21 +884,131 @@ private fun CyberHeaderStrip(
           )
         }
         Spacer(modifier = Modifier.width(8.dp))
-        Text(
-          text = stringResource(R.string.app_name),
-          style = MaterialTheme.typography.titleMedium,
-          color = MaterialTheme.colorScheme.onSurface,
-          maxLines = 1,
-          overflow = TextOverflow.Ellipsis,
-        )
+        Column(modifier = Modifier.weight(1f)) {
+          Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(5.dp),
+          ) {
+            Text(
+              text = stringResource(R.string.app_name),
+              style = MaterialTheme.typography.titleMedium.copy(fontSize = 13.5.sp),
+              color = if (isVip) ImperialGoldBright else MaterialTheme.colorScheme.onSurface,
+              maxLines = 1,
+              overflow = TextOverflow.Ellipsis,
+              modifier = Modifier.weight(1f, fill = false),
+            )
+            if (isVip) {
+              Surface(
+                color = RoyalGold.copy(alpha = 0.22f),
+                shape = RoundedCornerShape(999.dp),
+                border = BorderStroke(0.8.dp, RoyalGold.copy(alpha = 0.7f)),
+              ) {
+                Text(
+                  text = stringResource(R.string.vip_pro_header_tag),
+                  style = MaterialTheme.typography.labelSmall.copy(
+                    fontSize = 8.sp,
+                    fontWeight = FontWeight.ExtraBold,
+                  ),
+                  color = RoyalGold,
+                  modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp),
+                )
+              }
+            }
+          }
+
+          Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+          ) {
+            Surface(
+              color = NeonEmerald.copy(alpha = 0.14f),
+              shape = RoundedCornerShape(999.dp),
+              border = BorderStroke(0.8.dp, NeonEmerald.copy(alpha = 0.4f)),
+              modifier = Modifier.testTag("live_users_badge"),
+            ) {
+              Row(
+                modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+              ) {
+                Box(
+                  modifier = Modifier
+                    .size(5.dp)
+                    .alpha(pulseAlpha)
+                    .clip(CircleShape)
+                    .background(NeonEmerald),
+                )
+                Icon(
+                  imageVector = Icons.Default.People,
+                  contentDescription = stringResource(R.string.cd_live_users),
+                  tint = NeonEmerald,
+                  modifier = Modifier.size(10.dp),
+                )
+                Text(
+                  text = stringResource(R.string.live_online_format, state.liveUserCount),
+                  style = MaterialTheme.typography.labelSmall.copy(
+                    fontSize = 9.5.sp,
+                    fontWeight = FontWeight.Bold,
+                  ),
+                  color = NeonEmerald,
+                  maxLines = 1,
+                )
+              }
+            }
+          }
+        }
       }
 
-      Spacer(modifier = Modifier.width(6.dp))
+      Spacer(modifier = Modifier.width(4.dp))
 
       Row(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(4.dp),
       ) {
+        Surface(
+          onClick = onLoginOrAdminClick,
+          enabled = !state.isAdminAuthInProgress,
+          shape = RoundedCornerShape(999.dp),
+          color = if (isAdmin) NeonEmerald.copy(alpha = 0.18f) else CyberViolet.copy(alpha = 0.16f),
+          border = BorderStroke(
+            1.dp,
+            if (isAdmin) NeonEmerald.copy(alpha = 0.7f) else ElectricCyan.copy(alpha = 0.55f),
+          ),
+          modifier = Modifier.testTag("header_login_button"),
+        ) {
+          Row(
+            modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
+          ) {
+            if (state.isAdminAuthInProgress) {
+              CircularProgressIndicator(
+                modifier = Modifier.size(11.dp),
+                strokeWidth = 1.8.dp,
+                color = ElectricCyan,
+              )
+            } else {
+              Icon(
+                imageVector = if (isAdmin) Icons.Default.AdminPanelSettings else Icons.Default.Login,
+                contentDescription = stringResource(
+                  if (isAdmin) R.string.cd_admin_panel else R.string.cd_admin_login,
+                ),
+                tint = if (isAdmin) NeonEmerald else ElectricCyan,
+                modifier = Modifier.size(12.dp),
+              )
+            }
+            Text(
+              text = stringResource(if (isAdmin) R.string.header_admin_button else R.string.header_login_button),
+              style = MaterialTheme.typography.labelSmall.copy(
+                fontSize = 9.5.sp,
+                fontWeight = FontWeight.Bold,
+              ),
+              color = if (isAdmin) NeonEmerald else ElectricCyan,
+              maxLines = 1,
+            )
+          }
+        }
+
         Box(
           contentAlignment = Alignment.Center,
           modifier = Modifier
@@ -610,30 +1022,30 @@ private fun CyberHeaderStrip(
             modifier = Modifier
               .size(38.dp)
               .clip(CircleShape)
-              .background(DeepGoldSurface.copy(alpha = 0.92f), CircleShape)
+              .background(
+                if (isVip) RoyalGold.copy(alpha = 0.24f) else DeepGoldSurface.copy(alpha = 0.92f),
+                CircleShape,
+              )
               .drawBehind {
                 val outerR = (size.minDimension / 2f) - 1.5.dp.toPx()
                 val innerR = (outerR - 4.dp.toPx()).coerceAtLeast(1f)
                 rotate(degrees = rgbAngle, pivot = center) {
-                  // Outer RGB aura
                   drawCircle(
                     brush = rgbSweepBrush,
                     radius = outerR,
                     style = Stroke(width = 4.8.dp.toPx()),
-                    alpha = 0.28f,
+                    alpha = if (isVip) 0.42f else 0.28f,
                   )
-                  // Sharp outer RGB perimeter ring
                   drawCircle(
                     brush = rgbSweepBrush,
                     radius = outerR,
                     style = Stroke(width = 1.9.dp.toPx()),
                   )
-                  // Soft inner circular RGB ambient glow
                   drawCircle(
                     brush = rgbSweepBrush,
                     radius = innerR,
                     style = Stroke(width = 4.2.dp.toPx()),
-                    alpha = 0.22f,
+                    alpha = 0.24f,
                   )
                 }
               },
@@ -645,18 +1057,18 @@ private fun CyberHeaderStrip(
               Icon(
                 imageVector = Icons.Default.WorkspacePremium,
                 contentDescription = stringResource(R.string.cd_vip),
-                tint = RoyalGold,
+                tint = if (isVip) ImperialGoldBright else RoyalGold,
                 modifier = Modifier.size(12.dp),
               )
               Text(
-                text = stringResource(R.string.vip_button),
+                text = if (isVip) "PRO" else stringResource(R.string.vip_button),
                 style = MaterialTheme.typography.labelSmall.copy(
                   fontSize = 8.sp,
                   lineHeight = 9.sp,
                   fontWeight = FontWeight.ExtraBold,
                   letterSpacing = 0.6.sp,
                 ),
-                color = RoyalGold,
+                color = if (isVip) ImperialGoldBright else RoyalGold,
                 maxLines = 1,
               )
             }
@@ -669,7 +1081,7 @@ private fun CyberHeaderStrip(
           border = BorderStroke(1.dp, statusColor.copy(alpha = 0.4f)),
         ) {
           Row(
-            modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp),
+            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
             verticalAlignment = Alignment.CenterVertically,
           ) {
             Box(
@@ -699,8 +1111,180 @@ private fun CyberHeaderStrip(
 }
 
 @Composable
+private fun VipUltraCommandDeck(
+  remainingSeconds: Long,
+  activeKey: String,
+  isRunningOrInstalling: Boolean,
+  neonBrush: Brush,
+  onQuickInput: (String) -> Unit,
+  onClearConsole: () -> Unit,
+  onFloatClick: () -> Unit,
+) {
+  Surface(
+    color = DeepGoldSurface.copy(alpha = 0.90f),
+    shape = RoundedCornerShape(14.dp),
+    border = BorderStroke(1.2.dp, neonBrush),
+    modifier = Modifier
+      .fillMaxWidth()
+      .testTag("vip_command_deck"),
+  ) {
+    Column(
+      modifier = Modifier
+        .fillMaxWidth()
+        .padding(horizontal = 10.dp, vertical = 8.dp),
+      verticalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+      Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically,
+      ) {
+        Row(
+          verticalAlignment = Alignment.CenterVertically,
+          horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+          Icon(
+            imageVector = Icons.Default.WorkspacePremium,
+            contentDescription = null,
+            tint = ImperialGoldBright,
+            modifier = Modifier.size(16.dp),
+          )
+          Text(
+            text = "VIP ENGINE · $activeKey",
+            fontFamily = JetBrainsMonoFamily,
+            fontSize = 10.5.sp,
+            fontWeight = FontWeight.Bold,
+            color = RoyalGold,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+          )
+        }
+
+        Row(
+          verticalAlignment = Alignment.CenterVertically,
+          horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+          Icon(
+            imageVector = Icons.Default.Shield,
+            contentDescription = null,
+            tint = ElectricCyan,
+            modifier = Modifier.size(12.dp),
+          )
+          Surface(
+            color = NeonEmerald.copy(alpha = 0.16f),
+            shape = RoundedCornerShape(999.dp),
+            border = BorderStroke(0.8.dp, NeonEmerald.copy(alpha = 0.5f)),
+          ) {
+            Row(
+              modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
+              verticalAlignment = Alignment.CenterVertically,
+              horizontalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+              Icon(
+                imageVector = Icons.Default.Timer,
+                contentDescription = null,
+                tint = NeonEmerald,
+                modifier = Modifier.size(11.dp),
+              )
+              Text(
+                text = formatVipCountdown(remainingSeconds),
+                fontFamily = JetBrainsMonoFamily,
+                fontSize = 10.sp,
+                fontWeight = FontWeight.Bold,
+                color = NeonEmerald,
+              )
+            }
+          }
+        }
+      }
+
+      Row(
+        modifier = Modifier
+          .fillMaxWidth()
+          .horizontalScroll(rememberScrollState()),
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+      ) {
+        VipMacroPill(
+          label = "Input 1",
+          enabled = isRunningOrInstalling,
+          onClick = { onQuickInput("1") },
+        )
+        VipMacroPill(
+          label = "Input 2",
+          enabled = isRunningOrInstalling,
+          onClick = { onQuickInput("2") },
+        )
+        VipMacroPill(
+          label = stringResource(R.string.quick_enter),
+          icon = Icons.Default.KeyboardReturn,
+          enabled = isRunningOrInstalling,
+          onClick = { onQuickInput("") },
+        )
+        VipMacroPill(
+          label = stringResource(R.string.quick_clear),
+          icon = Icons.Default.CleaningServices,
+          enabled = true,
+          onClick = onClearConsole,
+        )
+        VipMacroPill(
+          label = stringResource(R.string.floating_window),
+          icon = Icons.Default.PictureInPictureAlt,
+          enabled = true,
+          onClick = onFloatClick,
+        )
+      }
+    }
+  }
+}
+
+@Composable
+private fun VipMacroPill(
+  label: String,
+  icon: androidx.compose.ui.graphics.vector.ImageVector? = null,
+  enabled: Boolean,
+  onClick: () -> Unit,
+) {
+  Surface(
+    onClick = onClick,
+    enabled = enabled,
+    shape = RoundedCornerShape(999.dp),
+    color = if (enabled) RoyalGold.copy(alpha = 0.16f) else RoyalGold.copy(alpha = 0.06f),
+    border = BorderStroke(
+      1.dp,
+      if (enabled) RoyalGold.copy(alpha = 0.55f) else RoyalGold.copy(alpha = 0.2f),
+    ),
+  ) {
+    Row(
+      modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+      verticalAlignment = Alignment.CenterVertically,
+      horizontalArrangement = Arrangement.spacedBy(4.dp),
+    ) {
+      if (icon != null) {
+        Icon(
+          imageVector = icon,
+          contentDescription = null,
+          tint = if (enabled) RoyalGold else RoyalGold.copy(alpha = 0.4f),
+          modifier = Modifier.size(13.dp),
+        )
+      }
+      Text(
+        text = label,
+        style = MaterialTheme.typography.labelSmall.copy(
+          fontWeight = FontWeight.Bold,
+          fontSize = 10.5.sp,
+        ),
+        color = if (enabled) ImperialGoldBright else RoyalGold.copy(alpha = 0.4f),
+      )
+    }
+  }
+}
+
+@Composable
 private fun NeonPillActionRow(
   state: PyRunnerUiState,
+  isVip: Boolean,
+  launchBlocked: Boolean,
   onStart: () -> Unit,
   onStop: () -> Unit,
   onRestart: () -> Unit,
@@ -710,9 +1294,11 @@ private fun NeonPillActionRow(
     horizontalArrangement = Arrangement.spacedBy(8.dp),
     verticalAlignment = Alignment.CenterVertically,
   ) {
+    val startAccent = if (isVip) RoyalGold else NeonEmerald
+    val canStart = !state.isRunningOrInstalling && !launchBlocked
     OutlinedButton(
       onClick = onStart,
-      enabled = !state.isRunningOrInstalling,
+      enabled = canStart,
       modifier = Modifier
         .weight(1f)
         .height(48.dp)
@@ -721,16 +1307,16 @@ private fun NeonPillActionRow(
       contentPadding = PaddingValues(horizontal = 8.dp),
       border = BorderStroke(
         1.5.dp,
-        if (!state.isRunningOrInstalling) NeonEmerald else NeonEmerald.copy(alpha = 0.28f),
+        if (canStart) startAccent else startAccent.copy(alpha = 0.28f),
       ),
       colors = ButtonDefaults.outlinedButtonColors(
-        containerColor = if (!state.isRunningOrInstalling) {
-          NeonEmerald.copy(alpha = 0.16f)
+        containerColor = if (canStart) {
+          startAccent.copy(alpha = if (isVip) 0.24f else 0.16f)
         } else {
-          NeonEmerald.copy(alpha = 0.05f)
+          startAccent.copy(alpha = 0.05f)
         },
-        contentColor = NeonEmerald,
-        disabledContentColor = NeonEmerald.copy(alpha = 0.45f),
+        contentColor = startAccent,
+        disabledContentColor = startAccent.copy(alpha = 0.45f),
       ),
     ) {
       Icon(
@@ -740,8 +1326,8 @@ private fun NeonPillActionRow(
       )
       Spacer(modifier = Modifier.width(4.dp))
       Text(
-        text = stringResource(R.string.start_button),
-        style = MaterialTheme.typography.labelLarge,
+        text = stringResource(if (isVip) R.string.vip_start_button else R.string.start_button),
+        style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold),
         maxLines = 1,
       )
     }
@@ -782,18 +1368,21 @@ private fun NeonPillActionRow(
       )
     }
 
+    val restartAccent = if (isVip) ImperialGoldBright else ElectricCyan
     OutlinedButton(
       onClick = onRestart,
+      enabled = !launchBlocked,
       modifier = Modifier
         .weight(1f)
         .height(48.dp)
         .testTag("restart_button"),
       shape = RoundedCornerShape(999.dp),
       contentPadding = PaddingValues(horizontal = 8.dp),
-      border = BorderStroke(1.5.dp, ElectricCyan),
+      border = BorderStroke(1.5.dp, if (!launchBlocked) restartAccent else restartAccent.copy(alpha = 0.28f)),
       colors = ButtonDefaults.outlinedButtonColors(
-        containerColor = ElectricCyan.copy(alpha = 0.14f),
-        contentColor = ElectricCyan,
+        containerColor = if (!launchBlocked) restartAccent.copy(alpha = 0.14f) else restartAccent.copy(alpha = 0.05f),
+        contentColor = restartAccent,
+        disabledContentColor = restartAccent.copy(alpha = 0.45f),
       ),
     ) {
       Icon(
@@ -803,8 +1392,8 @@ private fun NeonPillActionRow(
       )
       Spacer(modifier = Modifier.width(4.dp))
       Text(
-        text = stringResource(R.string.restart_button),
-        style = MaterialTheme.typography.labelLarge,
+        text = stringResource(if (isVip) R.string.vip_restart_button else R.string.restart_button),
+        style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold),
         maxLines = 1,
       )
     }
@@ -815,6 +1404,7 @@ private fun NeonPillActionRow(
 private fun CyberTerminalStage(
   lines: List<TerminalLine>,
   status: RunnerStatus,
+  isVip: Boolean,
   neonBrush: Brush,
   imeBottomPx: Int,
   onDeleteAccounts: () -> Unit,
@@ -839,7 +1429,7 @@ private fun CyberTerminalStage(
 
   Surface(
     modifier = modifier
-      .border(1.6.dp, neonBrush, RoundedCornerShape(16.dp))
+      .border(if (isVip) 1.8.dp else 1.6.dp, neonBrush, RoundedCornerShape(16.dp))
       .testTag("terminal_output"),
     color = MaterialTheme.colorScheme.surfaceContainerLowest,
     shape = RoundedCornerShape(16.dp),
@@ -848,7 +1438,10 @@ private fun CyberTerminalStage(
       Row(
         modifier = Modifier
           .fillMaxWidth()
-          .background(MaterialTheme.colorScheme.surface.copy(alpha = 0.85f))
+          .background(
+            if (isVip) DeepGoldSurface.copy(alpha = 0.85f)
+            else MaterialTheme.colorScheme.surface.copy(alpha = 0.85f),
+          )
           .padding(start = 12.dp, end = 4.dp, top = 2.dp, bottom = 2.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.SpaceBetween,
@@ -862,9 +1455,11 @@ private fun CyberTerminalStage(
           Box(modifier = Modifier.size(7.dp).clip(CircleShape).background(NeonEmerald))
           Spacer(modifier = Modifier.width(6.dp))
           Text(
-            text = "LIVE CONSOLE",
-            style = MaterialTheme.typography.labelSmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            text = if (isVip) "VIP ROYAL CONSOLE" else "LIVE CONSOLE",
+            style = MaterialTheme.typography.labelSmall.copy(
+              fontWeight = if (isVip) FontWeight.Bold else FontWeight.Medium,
+            ),
+            color = if (isVip) RoyalGold else MaterialTheme.colorScheme.onSurfaceVariant,
           )
         }
 
@@ -872,7 +1467,7 @@ private fun CyberTerminalStage(
           Text(
             text = if (status == RunnerStatus.RUNNING) "ONLINE" else status.name,
             style = MaterialTheme.typography.labelSmall,
-            color = if (status == RunnerStatus.RUNNING) NeonEmerald else ElectricCyan,
+            color = if (status == RunnerStatus.RUNNING) NeonEmerald else if (isVip) RoyalGold else ElectricCyan,
           )
           IconButton(
             onClick = onDeleteAccounts,
@@ -934,8 +1529,8 @@ private fun CyberTerminalStage(
             modifier = Modifier
               .align(Alignment.BottomEnd)
               .padding(10.dp),
-            containerColor = MaterialTheme.colorScheme.primaryContainer,
-            contentColor = ElectricCyan,
+            containerColor = if (isVip) DeepGoldSurface else MaterialTheme.colorScheme.primaryContainer,
+            contentColor = if (isVip) RoyalGold else ElectricCyan,
           ) {
             Icon(
               imageVector = Icons.Default.ArrowDownward,
@@ -952,6 +1547,7 @@ private fun CyberTerminalStage(
 private fun CyberCommandDock(
   value: String,
   isRunningOrInstalling: Boolean,
+  isVip: Boolean,
   neonBrush: Brush,
   onValueChange: (String) -> Unit,
   onSend: () -> Unit,
@@ -959,9 +1555,9 @@ private fun CyberCommandDock(
   var isFocused by remember { mutableStateOf(false) }
 
   Surface(
-    color = MaterialTheme.colorScheme.surface,
+    color = if (isVip) DeepGoldSurface.copy(alpha = 0.72f) else MaterialTheme.colorScheme.surface,
     shape = RoundedCornerShape(14.dp),
-    border = if (isFocused) {
+    border = if (isFocused || isVip) {
       BorderStroke(1.6.dp, neonBrush)
     } else {
       BorderStroke(1.dp, MaterialTheme.colorScheme.outline)
@@ -978,7 +1574,7 @@ private fun CyberCommandDock(
         fontFamily = JetBrainsMonoFamily,
         fontWeight = FontWeight.Bold,
         fontSize = 15.sp,
-        color = if (isRunningOrInstalling) ElectricCyan else NeonEmerald,
+        color = if (isVip) RoyalGold else if (isRunningOrInstalling) ElectricCyan else NeonEmerald,
       )
       Spacer(modifier = Modifier.width(8.dp))
 
@@ -1004,7 +1600,7 @@ private fun CyberCommandDock(
             fontSize = 13.sp,
             color = MaterialTheme.colorScheme.onSurface,
           ),
-          cursorBrush = SolidColor(ElectricCyan),
+          cursorBrush = SolidColor(if (isVip) RoyalGold else ElectricCyan),
           keyboardOptions = KeyboardOptions(
             keyboardType = KeyboardType.Ascii,
             imeAction = ImeAction.Send,
@@ -1025,8 +1621,8 @@ private fun CyberCommandDock(
           .size(48.dp)
           .testTag("send_button"),
         colors = IconButtonDefaults.filledIconButtonColors(
-          containerColor = ElectricCyan,
-          contentColor = MaterialTheme.colorScheme.onPrimary,
+          containerColor = if (isVip) RoyalGold else ElectricCyan,
+          contentColor = if (isVip) OnRoyalGold else MaterialTheme.colorScheme.onPrimary,
         ),
       ) {
         Icon(
@@ -1246,253 +1842,6 @@ private fun PremiumUpdateDialog(
           ) {
             Text(
               text = stringResource(R.string.update_close),
-              style = MaterialTheme.typography.labelMedium,
-              color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-          }
-        }
-      }
-    }
-  }
-}
-
-@Composable
-private fun VipAccessDialog(
-  rgbSweepBrush: Brush,
-  rgbAngle: Float,
-  onDismiss: () -> Unit,
-) {
-  var keyInput by remember { mutableStateOf("") }
-  var errorMsg by remember { mutableStateOf<String?>(null) }
-  val emptyMsg = stringResource(R.string.vip_empty_key)
-  val wrongMsg = stringResource(R.string.vip_wrong_key)
-
-  val verifyAttempt: () -> Unit = {
-    errorMsg = if (keyInput.isBlank()) emptyMsg else wrongMsg
-  }
-
-  Dialog(
-    onDismissRequest = onDismiss,
-    properties = DialogProperties(usePlatformDefaultWidth = false),
-  ) {
-    Surface(
-      shape = RoundedCornerShape(24.dp),
-      color = MaterialTheme.colorScheme.surface,
-      border = BorderStroke(1.8.dp, rgbSweepBrush),
-      tonalElevation = 12.dp,
-      shadowElevation = 24.dp,
-      modifier = Modifier
-        .fillMaxWidth()
-        .padding(horizontal = 20.dp)
-        .widthIn(max = 420.dp)
-        .testTag("vip_access_dialog"),
-    ) {
-      Box(
-        modifier = Modifier
-          .fillMaxWidth()
-          .background(
-            Brush.verticalGradient(
-              colors = listOf(
-                RoyalAmber.copy(alpha = 0.16f),
-                DeepGoldSurface.copy(alpha = 0.45f),
-                Color.Transparent,
-              ),
-            ),
-          )
-          .padding(horizontal = 20.dp, vertical = 22.dp),
-      ) {
-        Column(
-          modifier = Modifier.fillMaxWidth(),
-          horizontalAlignment = Alignment.CenterHorizontally,
-        ) {
-          Box(
-            modifier = Modifier
-              .size(66.dp)
-              .clip(CircleShape)
-              .background(DeepGoldSurface.copy(alpha = 0.92f), CircleShape)
-              .drawBehind {
-                val outerR = (size.minDimension / 2f) - 2.dp.toPx()
-                val innerR = (outerR - 6.dp.toPx()).coerceAtLeast(1f)
-                rotate(degrees = rgbAngle, pivot = center) {
-                  drawCircle(
-                    brush = rgbSweepBrush,
-                    radius = outerR,
-                    style = Stroke(width = 6.dp.toPx()),
-                    alpha = 0.28f,
-                  )
-                  drawCircle(
-                    brush = rgbSweepBrush,
-                    radius = outerR,
-                    style = Stroke(width = 2.2.dp.toPx()),
-                  )
-                  drawCircle(
-                    brush = rgbSweepBrush,
-                    radius = innerR,
-                    style = Stroke(width = 5.dp.toPx()),
-                    alpha = 0.22f,
-                  )
-                }
-              },
-            contentAlignment = Alignment.Center,
-          ) {
-            Icon(
-              imageVector = Icons.Default.WorkspacePremium,
-              contentDescription = stringResource(R.string.cd_vip),
-              tint = RoyalGold,
-              modifier = Modifier.size(32.dp),
-            )
-          }
-
-          Spacer(modifier = Modifier.height(12.dp))
-
-          Surface(
-            color = RoyalAmber.copy(alpha = 0.16f),
-            shape = RoundedCornerShape(999.dp),
-            border = BorderStroke(1.dp, RoyalGold.copy(alpha = 0.55f)),
-          ) {
-            Text(
-              text = stringResource(R.string.vip_dialog_badge),
-              style = MaterialTheme.typography.labelSmall.copy(
-                fontWeight = FontWeight.ExtraBold,
-                letterSpacing = 1.sp,
-              ),
-              color = RoyalGold,
-              modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp),
-            )
-          }
-
-          Spacer(modifier = Modifier.height(10.dp))
-
-          Text(
-            text = stringResource(R.string.vip_dialog_title),
-            style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.Bold),
-            color = RoyalGold,
-            textAlign = TextAlign.Center,
-            modifier = Modifier.testTag("vip_dialog_title"),
-          )
-
-          Spacer(modifier = Modifier.height(6.dp))
-
-          Text(
-            text = stringResource(R.string.vip_dialog_subtitle),
-            style = MaterialTheme.typography.bodyMedium,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-            textAlign = TextAlign.Center,
-          )
-
-          Spacer(modifier = Modifier.height(16.dp))
-
-          OutlinedTextField(
-            value = keyInput,
-            onValueChange = {
-              keyInput = it
-              if (errorMsg != null) errorMsg = null
-            },
-            singleLine = true,
-            isError = errorMsg != null,
-            label = { Text(stringResource(R.string.vip_key_label)) },
-            placeholder = { Text(stringResource(R.string.vip_key_hint)) },
-            leadingIcon = {
-              Icon(
-                imageVector = Icons.Default.Key,
-                contentDescription = null,
-                tint = if (errorMsg != null) SignalCrimson else RoyalGold,
-                modifier = Modifier.size(19.dp),
-              )
-            },
-            textStyle = TextStyle(
-              fontFamily = JetBrainsMonoFamily,
-              fontSize = 13.5.sp,
-              color = MaterialTheme.colorScheme.onSurface,
-            ),
-            keyboardOptions = KeyboardOptions(
-              keyboardType = KeyboardType.Ascii,
-              imeAction = ImeAction.Done,
-            ),
-            keyboardActions = KeyboardActions(onDone = { verifyAttempt() }),
-            colors = OutlinedTextFieldDefaults.colors(
-              focusedBorderColor = RoyalGold,
-              unfocusedBorderColor = MaterialTheme.colorScheme.outline,
-              errorBorderColor = SignalCrimson,
-              focusedLabelColor = RoyalGold,
-              unfocusedLabelColor = MaterialTheme.colorScheme.onSurfaceVariant,
-              errorLabelColor = SignalCrimson,
-              cursorColor = RoyalGold,
-            ),
-            shape = RoundedCornerShape(14.dp),
-            modifier = Modifier
-              .fillMaxWidth()
-              .testTag("vip_key_input"),
-          )
-
-          AnimatedVisibility(visible = errorMsg != null) {
-            Surface(
-              color = SignalCrimson.copy(alpha = 0.14f),
-              shape = RoundedCornerShape(12.dp),
-              border = BorderStroke(1.dp, SignalCrimson.copy(alpha = 0.5f)),
-              modifier = Modifier
-                .fillMaxWidth()
-                .padding(top = 10.dp),
-            ) {
-              Row(
-                modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-              ) {
-                Icon(
-                  imageVector = Icons.Default.ErrorOutline,
-                  contentDescription = null,
-                  tint = SignalCrimson,
-                  modifier = Modifier.size(18.dp),
-                )
-                Text(
-                  text = errorMsg.orEmpty(),
-                  style = MaterialTheme.typography.labelMedium,
-                  color = SignalCrimson,
-                  modifier = Modifier.testTag("vip_error_text"),
-                )
-              }
-            }
-          }
-
-          Spacer(modifier = Modifier.height(16.dp))
-
-          Button(
-            onClick = verifyAttempt,
-            shape = RoundedCornerShape(999.dp),
-            colors = ButtonDefaults.buttonColors(
-              containerColor = RoyalGold,
-              contentColor = OnRoyalGold,
-            ),
-            contentPadding = PaddingValues(vertical = 12.dp, horizontal = 16.dp),
-            modifier = Modifier
-              .fillMaxWidth()
-              .height(48.dp)
-              .testTag("vip_submit_button"),
-          ) {
-            Icon(
-              imageVector = Icons.Default.VerifiedUser,
-              contentDescription = null,
-              modifier = Modifier.size(18.dp),
-            )
-            Spacer(modifier = Modifier.width(8.dp))
-            Text(
-              text = stringResource(R.string.vip_submit_button),
-              style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold),
-            )
-          }
-
-          Spacer(modifier = Modifier.height(6.dp))
-
-          TextButton(
-            onClick = onDismiss,
-            modifier = Modifier
-              .fillMaxWidth()
-              .height(48.dp)
-              .testTag("vip_close_button"),
-          ) {
-            Text(
-              text = stringResource(R.string.vip_close_button),
               style = MaterialTheme.typography.labelMedium,
               color = MaterialTheme.colorScheme.onSurfaceVariant,
             )

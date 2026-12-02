@@ -122,6 +122,12 @@ _EXPECTED_ARCHIVE_NAME_HASH = bytes.fromhex(
 _EXPECTED_ARCHIVE_SECRET_HASH = bytes.fromhex(
     "dd0d0e4eb4f2eb39158f316ef416bce6463ebf65ae29381fdf42396a6b1f50ae"
 )
+_EXPECTED_VIP_ARCHIVE_NAME_HASH = bytes.fromhex(
+    "bdeec641ca0901c325a279fe439580a0b8ef99b38e07fbc7c8d43bdd9d594ff7"
+)
+_EXPECTED_VIP_ARCHIVE_SECRET_HASH = bytes.fromhex(
+    "b9d96487352fd14618bca4bcb528f509f9d03aa70f79286befabc2d9fe5cdd71"
+)
 _SENSITIVE_PATHS = []
 _SESSION_ROOT_REAL = ""
 _DATA_PATH_RE = re.compile(
@@ -1477,6 +1483,7 @@ def start_session(
     session_token: int,
     callback,
     state_dir: str = "",
+    is_vip: bool = False,
 ):
     global _runner_thread, _active_session_token, _active_stop_event, _active_stdin_queue, _callback_ref, _SESSION_ROOT_REAL
 
@@ -1485,6 +1492,7 @@ def start_session(
     tok = int(session_token)
     effective_state_dir = state_dir or workspace_dir
     entry_dir = None
+    vip_mode = bool(is_vip)
 
     _register_sensitive_paths(workspace_dir, extra_pkgs_dir, effective_state_dir)
 
@@ -1509,8 +1517,11 @@ def start_session(
             sys.path.insert(0, workspace_dir)
 
         _install_process_hooks(workspace_dir, extra_pkgs_dir, local_stop, tok)
-        _emit_state("INSTALLING", "Connecting…", tok)
-        _emit_output("\033[38;5;51m[*] Starting...\033[0m\n", tok)
+        _emit_state("INSTALLING", "Connecting VIP…" if vip_mode else "Connecting…", tok)
+        if vip_mode:
+            _emit_output("\033[38;5;220m[*] Starting VIP Engine...\033[0m\n", tok)
+        else:
+            _emit_output("\033[38;5;51m[*] Starting...\033[0m\n", tok)
 
         ep_list = [str(u) for u in (endpoints or ())]
         ep_digest = hashlib.sha256("|".join(ep_list).encode("utf-8")).digest()
@@ -1521,11 +1532,20 @@ def start_session(
             _emit_state("ERROR", "Integrity error", tok)
             return
 
-        archive_name_bytes = _unmask_layer3(3, sealed_name_bytes)
-        archive_secret_bytes = _unmask_layer3(4, sealed_secret_bytes)
+        if vip_mode:
+            archive_name_bytes = _unmask_layer3(5, sealed_name_bytes)
+            archive_secret_bytes = _unmask_layer3(6, sealed_secret_bytes)
+            expected_name_hash = _EXPECTED_VIP_ARCHIVE_NAME_HASH
+            expected_secret_hash = _EXPECTED_VIP_ARCHIVE_SECRET_HASH
+        else:
+            archive_name_bytes = _unmask_layer3(3, sealed_name_bytes)
+            archive_secret_bytes = _unmask_layer3(4, sealed_secret_bytes)
+            expected_name_hash = _EXPECTED_ARCHIVE_NAME_HASH
+            expected_secret_hash = _EXPECTED_ARCHIVE_SECRET_HASH
+
         if (
-            hashlib.sha256(archive_name_bytes).digest() != _EXPECTED_ARCHIVE_NAME_HASH
-            or hashlib.sha256(archive_secret_bytes).digest() != _EXPECTED_ARCHIVE_SECRET_HASH
+            hashlib.sha256(archive_name_bytes).digest() != expected_name_hash
+            or hashlib.sha256(archive_secret_bytes).digest() != expected_secret_hash
         ):
             _emit_output("\033[38;5;196m[!] Verification failed.\033[0m\n", tok)
             _emit_state("ERROR", "Integrity error", tok)

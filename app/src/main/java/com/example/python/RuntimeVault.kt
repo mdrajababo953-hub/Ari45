@@ -7,6 +7,8 @@ internal class VerifiedRuntimeBundle(
   val endpoints: Array<String>,
   val sealedName: ByteArray,
   val sealedSecret: ByteArray,
+  val sealedVipName: ByteArray,
+  val sealedVipSecret: ByteArray,
 )
 
 internal object RuntimeVault {
@@ -124,6 +126,43 @@ internal object RuntimeVault {
     0xEE.toByte(), 0xAA.toByte(), 0xAE.toByte(), 0xD5.toByte(), 0x98.toByte(), 0xE9.toByte(), 0x5E.toByte(), 0xA9.toByte(),
   )
 
+  private val SEALED_VIP_SLOT_A = byteArrayOf(
+    0x55.toByte(), 0x16.toByte(), 0x79.toByte(), 0x7C.toByte(), 0xED.toByte(), 0x54.toByte(), 0xB3.toByte(), 0x05.toByte(),
+    0x33.toByte(), 0x8A.toByte(), 0xAE.toByte(), 0x91.toByte(), 0x34.toByte(), 0x03.toByte(), 0xD0.toByte(), 0xD5.toByte(),
+    0x7E.toByte(), 0xBA.toByte(), 0xC4.toByte(), 0x1B.toByte(),
+  )
+
+  private val HASH_SEALED_VIP_A = byteArrayOf(
+    0x3C.toByte(), 0xF1.toByte(), 0xED.toByte(), 0x9D.toByte(), 0x8B.toByte(), 0x30.toByte(), 0xDC.toByte(), 0x94.toByte(),
+    0x8D.toByte(), 0xB1.toByte(), 0x28.toByte(), 0x63.toByte(), 0x69.toByte(), 0x27.toByte(), 0x22.toByte(), 0x83.toByte(),
+    0x1B.toByte(), 0x14.toByte(), 0x5F.toByte(), 0xA5.toByte(), 0xEC.toByte(), 0xAF.toByte(), 0xA6.toByte(), 0xC8.toByte(),
+    0x5F.toByte(), 0x48.toByte(), 0xE7.toByte(), 0xB7.toByte(), 0x10.toByte(), 0xFF.toByte(), 0xF1.toByte(), 0xD0.toByte(),
+  )
+
+  private val SEALED_VIP_SLOT_B = byteArrayOf(
+    0xCF.toByte(), 0x84.toByte(), 0x51.toByte(), 0x46.toByte(), 0x37.toByte(), 0x2F.toByte(), 0xBE.toByte(), 0xB5.toByte(),
+    0xD1.toByte(), 0x45.toByte(), 0xAC.toByte(), 0xDB.toByte(), 0x75.toByte(),
+  )
+
+  private val HASH_SEALED_VIP_B = byteArrayOf(
+    0xDA.toByte(), 0x03.toByte(), 0x7F.toByte(), 0xCD.toByte(), 0x14.toByte(), 0xF3.toByte(), 0xC5.toByte(), 0x76.toByte(),
+    0x1E.toByte(), 0x31.toByte(), 0x29.toByte(), 0xB7.toByte(), 0x49.toByte(), 0x5C.toByte(), 0xF7.toByte(), 0xF7.toByte(),
+    0xE4.toByte(), 0x02.toByte(), 0x05.toByte(), 0xD3.toByte(), 0xDA.toByte(), 0xED.toByte(), 0x9F.toByte(), 0x92.toByte(),
+    0x27.toByte(), 0x0F.toByte(), 0xFF.toByte(), 0x62.toByte(), 0x22.toByte(), 0xA1.toByte(), 0x8F.toByte(), 0x19.toByte(),
+  )
+
+  private val SEALED_ADMIN_PASS_SLOT = byteArrayOf(
+    0xE8.toByte(), 0x92.toByte(), 0x79.toByte(), 0x20.toByte(), 0xA1.toByte(), 0x5B.toByte(), 0x3F.toByte(), 0xA7.toByte(),
+    0x92.toByte(), 0x8A.toByte(), 0xD4.toByte(), 0x20.toByte(), 0xF5.toByte(), 0x28.toByte(), 0x4B.toByte(),
+  )
+
+  private val HASH_SEALED_ADMIN_PASS = byteArrayOf(
+    0x12.toByte(), 0xCA.toByte(), 0xBB.toByte(), 0x6E.toByte(), 0xE4.toByte(), 0xDA.toByte(), 0x46.toByte(), 0x74.toByte(),
+    0x65.toByte(), 0xD8.toByte(), 0x62.toByte(), 0xAA.toByte(), 0xEA.toByte(), 0x09.toByte(), 0xEA.toByte(), 0x98.toByte(),
+    0xA2.toByte(), 0xB6.toByte(), 0x79.toByte(), 0xB6.toByte(), 0x3A.toByte(), 0xB0.toByte(), 0x0D.toByte(), 0x97.toByte(),
+    0x1F.toByte(), 0xAD.toByte(), 0x7A.toByte(), 0x40.toByte(), 0xE1.toByte(), 0xD7.toByte(), 0xD6.toByte(), 0x86.toByte(),
+  )
+
   private val HASH_LUT = byteArrayOf(
     0x0F.toByte(), 0x3D.toByte(), 0x4F.toByte(), 0x97.toByte(), 0x05.toByte(), 0x65.toByte(), 0x83.toByte(), 0x7B.toByte(),
     0xAE.toByte(), 0x2C.toByte(), 0x89.toByte(), 0x53.toByte(), 0x22.toByte(), 0x3B.toByte(), 0x3C.toByte(), 0xEE.toByte(),
@@ -197,12 +236,16 @@ internal object RuntimeVault {
       val e2Bytes = decodeSlotBytes(masterKey, lut, 2, TERTIARY_DATA)
       val sealedA = decodeSlotBytes(masterKey, lut, 3, SEALED_SLOT_A)
       val sealedB = decodeSlotBytes(masterKey, lut, 4, SEALED_SLOT_B)
+      val sealedVipA = decodeSlotBytes(masterKey, lut, 5, SEALED_VIP_SLOT_A)
+      val sealedVipB = decodeSlotBytes(masterKey, lut, 6, SEALED_VIP_SLOT_B)
 
       if (!MessageDigest.isEqual(sha256(e0Bytes), HASH_PRIMARY)) return null
       if (!MessageDigest.isEqual(sha256(e1Bytes), HASH_SECONDARY)) return null
       if (!MessageDigest.isEqual(sha256(e2Bytes), HASH_TERTIARY)) return null
       if (!MessageDigest.isEqual(sha256(sealedA), HASH_SEALED_A)) return null
       if (!MessageDigest.isEqual(sha256(sealedB), HASH_SEALED_B)) return null
+      if (!MessageDigest.isEqual(sha256(sealedVipA), HASH_SEALED_VIP_A)) return null
+      if (!MessageDigest.isEqual(sha256(sealedVipB), HASH_SEALED_VIP_B)) return null
 
       val e0 = String(e0Bytes, Charsets.UTF_8)
       val e1 = String(e1Bytes, Charsets.UTF_8)
@@ -214,9 +257,54 @@ internal object RuntimeVault {
         endpoints = arrayOf(e0, e1, e2),
         sealedName = sealedA,
         sealedSecret = sealedB,
+        sealedVipName = sealedVipA,
+        sealedVipSecret = sealedVipB,
       )
     } catch (_: Throwable) {
       null
+    }
+  }
+
+  internal fun verifyAdminPasscodeWithLut(
+    appName: String,
+    packageName: String,
+    lut: ByteArray,
+    candidate: String,
+  ): Boolean {
+    if (
+      candidate.isEmpty() ||
+      lut.size != LUT_SIZE ||
+      !MessageDigest.isEqual(sha256(lut), HASH_LUT) ||
+      !isAppNameDigestValid(appName) ||
+      !isPackageDigestValid(packageName)
+    ) {
+      return false
+    }
+    return try {
+      val masterKey = deriveMasterKey(appName, packageName)
+      val sealedPass = decodeSlotBytes(masterKey, lut, 7, SEALED_ADMIN_PASS_SLOT)
+      if (!MessageDigest.isEqual(sha256(sealedPass), HASH_SEALED_ADMIN_PASS)) {
+        return false
+      }
+      val candidateBytes = candidate.toByteArray(Charsets.UTF_8)
+      val matches = MessageDigest.isEqual(candidateBytes, sealedPass) &&
+        MessageDigest.isEqual(sha256(candidateBytes), HASH_SEALED_ADMIN_PASS)
+      sealedPass.fill(0)
+      candidateBytes.fill(0)
+      matches
+    } catch (_: Throwable) {
+      false
+    }
+  }
+
+  fun verifyAdminPasscode(context: Context, candidate: String): Boolean {
+    return try {
+      val appCtx = context.applicationContext
+      val label = appCtx.applicationInfo.loadLabel(appCtx.packageManager).toString()
+      val lut = appCtx.assets.open(LUT_ASSET_NAME).use { it.readBytes() }
+      verifyAdminPasscodeWithLut(label, appCtx.packageName, lut, candidate)
+    } catch (_: Throwable) {
+      false
     }
   }
 

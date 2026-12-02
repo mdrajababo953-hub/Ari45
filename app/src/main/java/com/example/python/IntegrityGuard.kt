@@ -19,10 +19,21 @@ object IntegrityGuard {
     "com.example.MainActivity",
     "androidx.compose.ui.tooling.PreviewActivity",
     "androidx.activity.ComponentActivity",
+    "com.google.firebase.auth.internal.GenericIdpActivity",
+    "com.google.firebase.auth.internal.RecaptchaActivity",
+    "androidx.credentials.playservices.HiddenActivity",
+    "androidx.credentials.playservices.IdentityCredentialApiHiddenActivity",
+    "com.google.android.gms.auth.api.signin.internal.SignInHubActivity",
+    "com.google.android.gms.common.api.GoogleApiActivity",
+    "com.google.android.play.core.common.PlayCoreDialogWrapperActivity",
   )
 
   private val ALLOWED_SERVICES = setOf(
     "com.example.service.PythonRunnerService",
+    "com.google.firebase.components.ComponentDiscoveryService",
+    "androidx.credentials.playservices.CredentialProviderMetadataHolder",
+    "com.google.android.gms.auth.api.signin.RevocationBoundService",
+    "com.google.android.gms.metadata.ModuleDependencies",
   )
 
   private val ALLOWED_MAIN_METHODS = setOf("onCreate", "onResume")
@@ -97,7 +108,9 @@ object IntegrityGuard {
     }
 
     val activities = pkgInfo.activities ?: return false
-    if (activities.isEmpty()) return false
+    if (activities.none { it.name == MainActivity::class.java.name }) {
+      return false
+    }
     for (act in activities) {
       if (act.name !in ALLOWED_ACTIVITIES) {
         return false
@@ -105,8 +118,13 @@ object IntegrityGuard {
     }
 
     val services = pkgInfo.services ?: return false
-    if (services.size != 1 || services[0].name !in ALLOWED_SERVICES) {
+    if (services.none { it.name == PythonRunnerService::class.java.name }) {
       return false
+    }
+    for (svc in services) {
+      if (svc.name !in ALLOWED_SERVICES) {
+        return false
+      }
     }
 
     val launcherIntent = Intent(Intent.ACTION_MAIN).apply {
@@ -135,7 +153,7 @@ object IntegrityGuard {
     }
     for (field in cls.declaredFields) {
       val name = field.name
-      if (name != "\$stable" && name != "\$jacocoData") {
+      if (!field.isSynthetic && name != "\$stable" && name != "\$jacocoData") {
         return false
       }
     }

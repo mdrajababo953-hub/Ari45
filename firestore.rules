@@ -1,0 +1,334 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidDeviceId(id) {
+      return id is string && id.size() == 64 && id.matches('^[a-f0-9]{64}$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isAdmin() {
+      return isSignedIn() && (
+        exists(/databases/$(database)/documents/admins/$(request.auth.uid)) ||
+        (
+          'email' in request.auth.token &&
+          request.auth.token.email == 'mdrajababo953@gmail.com' &&
+          request.auth.token.get('email_verified', false) == true
+        )
+      );
+    }
+
+    function isValidUserDoc(data) {
+      return data.userId is string &&
+             data.userId.size() >= 1 && data.userId.size() <= 128 &&
+             data.deviceId is string &&
+             data.deviceId.size() >= 16 && data.deviceId.size() <= 128 &&
+             (!('email' in data) || (data.email is string && data.email.size() <= 200)) &&
+             (!('displayName' in data) || (data.displayName is string && data.displayName.size() <= 120)) &&
+             (!('activeVipKey' in data) || (data.activeVipKey is string && data.activeVipKey.size() <= 128)) &&
+             data.serverClockAt is timestamp && data.serverClockAt <= request.time &&
+             data.createdAt is timestamp && data.createdAt <= request.time &&
+             data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
+    function isValidDeviceProfile(data) {
+      return isValidDeviceId(data.deviceId) &&
+             data.deviceName is string &&
+             data.deviceName.size() >= 1 && data.deviceName.size() <= 120 &&
+             (!('activeVipKey' in data) || (data.activeVipKey is string && data.activeVipKey.size() <= 128)) &&
+             data.serverClockAt is timestamp && data.serverClockAt <= request.time &&
+             data.createdAt is timestamp && data.createdAt <= request.time &&
+             data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
+    function isValidVipKey(data) {
+      return data.active is bool &&
+             (!('durationHours' in data) || (data.durationHours is int && data.durationHours >= 1 && data.durationHours <= 8760)) &&
+             (!('note' in data) || (data.note is string && data.note.size() <= 160)) &&
+             (!('used' in data) || data.used is bool) &&
+             (!('usedByUid' in data) || (data.usedByUid is string && data.usedByUid.size() <= 128)) &&
+             (!('usedByDeviceId' in data) || (data.usedByDeviceId is string && data.usedByDeviceId.size() <= 128)) &&
+             (!('usedByDeviceName' in data) || (data.usedByDeviceName is string && data.usedByDeviceName.size() <= 120)) &&
+             (!('usedByEmail' in data) || (data.usedByEmail is string && data.usedByEmail.size() <= 200)) &&
+             (!('redeemedAt' in data) || (data.redeemedAt is timestamp && data.redeemedAt <= request.time)) &&
+             (!('createdAt' in data) || (data.createdAt is timestamp && data.createdAt <= request.time)) &&
+             (!('updatedAt' in data) || (data.updatedAt is timestamp && data.updatedAt <= request.time));
+    }
+
+    function isRedeemingUnusedKey() {
+      return existing().active == true &&
+             (!('used' in existing()) || existing().used == false) &&
+             (!('usedByDeviceId' in existing()) || existing().usedByDeviceId == '') &&
+             incoming().used == true &&
+             incoming().active == existing().active &&
+             isValidDeviceId(incoming().usedByDeviceId) &&
+             incoming().usedByDeviceName is string &&
+             incoming().usedByDeviceName.size() >= 1 &&
+             incoming().usedByDeviceName.size() <= 120 &&
+             (!('usedByUid' in incoming()) || incoming().usedByUid == '' || (isSignedIn() && incoming().usedByUid == request.auth.uid)) &&
+             (!('usedByEmail' in incoming()) || incoming().usedByEmail == '' || (isSignedIn() && 'email' in request.auth.token && incoming().usedByEmail == request.auth.token.email)) &&
+             incoming().redeemedAt is timestamp &&
+             incoming().redeemedAt <= request.time &&
+             (!('durationHours' in existing()) || incoming().durationHours == existing().durationHours) &&
+             (!('createdAt' in existing()) || incoming().createdAt == existing().createdAt) &&
+             (!('note' in existing()) || incoming().note == existing().note) &&
+             incoming().diff(existing()).affectedKeys().hasOnly([
+               'used', 'usedByUid', 'usedByDeviceId', 'usedByDeviceName', 'usedByEmail', 'redeemedAt', 'updatedAt'
+             ]);
+    }
+
+    function isValidDevicePresence(data) {
+      return isValidDeviceId(data.deviceId) &&
+             data.deviceName is string &&
+             data.deviceName.size() >= 1 && data.deviceName.size() <= 120 &&
+             data.vipActive is bool &&
+             (!('activeVipKey' in data) || (data.activeVipKey is string && data.activeVipKey.size() <= 128)) &&
+             data.sessionState is string &&
+             data.sessionState.size() >= 1 && data.sessionState.size() <= 32 &&
+             data.lastSeen is timestamp && data.lastSeen <= request.time &&
+             data.createdAt is timestamp && data.createdAt <= request.time;
+    }
+
+    function isValidBlockedDevice(data) {
+      return isValidDeviceId(data.deviceId) &&
+             data.deviceName is string &&
+             data.deviceName.size() >= 1 && data.deviceName.size() <= 120 &&
+             (!('reason' in data) || (data.reason is string && data.reason.size() <= 200)) &&
+             data.blocked is bool &&
+             data.blockedAt is timestamp && data.blockedAt <= request.time &&
+             data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
+    function isValidAppStats(data) {
+      return data.onlineCount is int &&
+             data.onlineCount >= 0 &&
+             data.onlineCount <= 1000000 &&
+             (!('lastDeviceId' in data) || isValidDeviceId(data.lastDeviceId)) &&
+             data.updatedAt is timestamp &&
+             data.updatedAt <= request.time;
+    }
+
+    function isValidAppConfig(data) {
+      return (!('maintenanceMode' in data) || data.maintenanceMode is bool) &&
+             (!('vipOnlyLaunch' in data) || data.vipOnlyLaunch is bool) &&
+             (!('announcement' in data) || (data.announcement is string && data.announcement.size() <= 300)) &&
+             data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
+    match /users/{userId} {
+      allow get: if isSignedIn() && isValidId(userId) && (request.auth.uid == userId || isAdmin());
+      allow list: if isSignedIn() && isAdmin();
+
+      allow create: if isSignedIn() &&
+                       isValidId(userId) &&
+                       request.auth.uid == userId &&
+                       incoming().userId == request.auth.uid &&
+                       incoming().keys().hasAll(['userId', 'deviceId', 'serverClockAt', 'createdAt', 'updatedAt']) &&
+                       incoming().keys().hasOnly([
+                         'userId', 'email', 'displayName', 'deviceId',
+                         'activeVipKey', 'serverClockAt', 'createdAt', 'updatedAt'
+                       ]) &&
+                       isValidUserDoc(incoming());
+
+      allow update: if isSignedIn() &&
+                       isValidId(userId) &&
+                       isValidUserDoc(incoming()) && (
+                         isAdmin() ||
+                         (
+                           request.auth.uid == userId &&
+                           incoming().userId == existing().userId &&
+                           incoming().createdAt == existing().createdAt &&
+                           incoming().diff(existing()).affectedKeys().hasOnly([
+                             'email', 'displayName', 'deviceId', 'activeVipKey', 'serverClockAt', 'updatedAt'
+                           ])
+                         )
+                       );
+
+      allow delete: if isSignedIn() && isValidId(userId) && isAdmin();
+    }
+
+    match /device_profiles/{deviceId} {
+      allow get: if isValidDeviceId(deviceId);
+      allow list: if isAdmin();
+
+      allow create: if isValidDeviceId(deviceId) &&
+                       incoming().deviceId == deviceId &&
+                       incoming().keys().hasAll(['deviceId', 'deviceName', 'serverClockAt', 'createdAt', 'updatedAt']) &&
+                       incoming().keys().hasOnly([
+                         'deviceId', 'deviceName', 'activeVipKey', 'serverClockAt', 'createdAt', 'updatedAt'
+                       ]) &&
+                       isValidDeviceProfile(incoming());
+
+      allow update: if isValidDeviceId(deviceId) &&
+                       isValidDeviceProfile(incoming()) && (
+                         isAdmin() ||
+                         (
+                           incoming().deviceId == existing().deviceId &&
+                           incoming().createdAt == existing().createdAt &&
+                           incoming().diff(existing()).affectedKeys().hasOnly([
+                             'deviceName', 'activeVipKey', 'serverClockAt', 'updatedAt'
+                           ])
+                         )
+                       );
+
+      allow delete: if isAdmin() && isValidDeviceId(deviceId);
+    }
+
+    match /vip_keys/{keyId} {
+      allow get: if isValidId(keyId);
+      allow list: if isAdmin();
+
+      allow create: if isAdmin() &&
+                       isValidId(keyId) &&
+                       incoming().keys().hasAll(['active']) &&
+                       incoming().keys().hasOnly([
+                         'active', 'durationHours', 'note', 'used',
+                         'usedByUid', 'usedByDeviceId', 'usedByDeviceName', 'usedByEmail',
+                         'redeemedAt', 'createdAt', 'updatedAt'
+                       ]) &&
+                       isValidVipKey(incoming());
+
+      allow update: if isValidId(keyId) &&
+                       isValidVipKey(incoming()) && (
+                         isAdmin() ||
+                         isRedeemingUnusedKey()
+                       );
+
+      allow delete: if isAdmin() && isValidId(keyId);
+    }
+
+    match /device_presence/{deviceId} {
+      allow get: if isValidDeviceId(deviceId);
+      allow list: if isAdmin();
+
+      allow create: if isValidDeviceId(deviceId) &&
+                       incoming().deviceId == deviceId &&
+                       incoming().keys().hasAll(['deviceId', 'deviceName', 'vipActive', 'sessionState', 'lastSeen', 'createdAt']) &&
+                       incoming().keys().hasOnly([
+                         'deviceId', 'deviceName', 'vipActive', 'activeVipKey', 'sessionState', 'lastSeen', 'createdAt'
+                       ]) &&
+                       isValidDevicePresence(incoming());
+
+      allow update: if isValidDeviceId(deviceId) &&
+                       isValidDevicePresence(incoming()) && (
+                         isAdmin() ||
+                         (
+                           incoming().deviceId == existing().deviceId &&
+                           incoming().createdAt == existing().createdAt &&
+                           incoming().diff(existing()).affectedKeys().hasOnly([
+                             'deviceName', 'vipActive', 'activeVipKey', 'sessionState', 'lastSeen'
+                           ])
+                         )
+                       );
+
+      allow delete: if isValidDeviceId(deviceId);
+    }
+
+    match /blocked_devices/{deviceId} {
+      allow get: if isValidDeviceId(deviceId);
+      allow list: if isAdmin();
+
+      allow create: if isAdmin() &&
+                       isValidDeviceId(deviceId) &&
+                       incoming().deviceId == deviceId &&
+                       incoming().keys().hasAll(['deviceId', 'deviceName', 'blocked', 'blockedAt', 'updatedAt']) &&
+                       incoming().keys().hasOnly([
+                         'deviceId', 'deviceName', 'reason', 'blocked', 'blockedAt', 'updatedAt'
+                       ]) &&
+                       isValidBlockedDevice(incoming());
+
+      allow update: if isAdmin() &&
+                       isValidDeviceId(deviceId) &&
+                       incoming().deviceId == existing().deviceId &&
+                       incoming().blockedAt == existing().blockedAt &&
+                       isValidBlockedDevice(incoming()) &&
+                       incoming().diff(existing()).affectedKeys().hasOnly([
+                         'deviceName', 'reason', 'blocked', 'updatedAt'
+                       ]);
+
+      allow delete: if isAdmin() && isValidDeviceId(deviceId);
+    }
+
+    match /app_stats/{statId} {
+      allow get: if statId == 'live';
+      allow list: if false;
+
+      allow create: if statId == 'live' &&
+                       isValidAppStats(incoming()) &&
+                       incoming().keys().hasAll(['onlineCount', 'updatedAt']) &&
+                       incoming().keys().hasOnly(['onlineCount', 'lastDeviceId', 'updatedAt']) && (
+                         isAdmin() ||
+                         (
+                           incoming().onlineCount == 1 &&
+                           'lastDeviceId' in incoming() &&
+                           isValidDeviceId(incoming().lastDeviceId) &&
+                           existsAfter(/databases/$(database)/documents/device_presence/$(incoming().lastDeviceId))
+                         )
+                       );
+
+      allow update: if statId == 'live' &&
+                       isValidAppStats(incoming()) &&
+                       incoming().keys().hasOnly(['onlineCount', 'lastDeviceId', 'updatedAt']) && (
+                         isAdmin() ||
+                         (
+                           incoming().diff(existing()).affectedKeys().hasOnly(['onlineCount', 'lastDeviceId', 'updatedAt']) &&
+                           'lastDeviceId' in incoming() &&
+                           isValidDeviceId(incoming().lastDeviceId) && (
+                             (
+                               incoming().onlineCount == existing().onlineCount + 1 &&
+                               existsAfter(/databases/$(database)/documents/device_presence/$(incoming().lastDeviceId))
+                             ) ||
+                             (
+                               incoming().onlineCount == existing().onlineCount - 1 &&
+                               incoming().onlineCount >= 0
+                             )
+                           )
+                         )
+                       );
+
+      allow delete: if false;
+    }
+
+    match /app_config/{configId} {
+      allow get: if configId == 'global';
+      allow list: if false;
+
+      allow create: if isAdmin() &&
+                       configId == 'global' &&
+                       incoming().keys().hasAll(['updatedAt']) &&
+                       incoming().keys().hasOnly(['maintenanceMode', 'vipOnlyLaunch', 'announcement', 'updatedAt']) &&
+                       isValidAppConfig(incoming());
+
+      allow update: if isAdmin() &&
+                       configId == 'global' &&
+                       incoming().keys().hasAll(['updatedAt']) &&
+                       incoming().keys().hasOnly(['maintenanceMode', 'vipOnlyLaunch', 'announcement', 'updatedAt']) &&
+                       isValidAppConfig(incoming());
+
+      allow delete: if false;
+    }
+
+    match /admins/{adminUid} {
+      allow get: if isSignedIn() && isValidId(adminUid) && (request.auth.uid == adminUid || isAdmin());
+      allow list, create, update, delete: if false;
+    }
+  }
+}

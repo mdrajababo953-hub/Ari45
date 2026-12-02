@@ -60,6 +60,26 @@ object PythonRuntimeManager {
   private val _updateTelegramUrl = MutableStateFlow<String?>(null)
   val updateTelegramUrl: StateFlow<String?> = _updateTelegramUrl.asStateFlow()
 
+  private val vipAccessGranted = AtomicBoolean(false)
+  @Volatile private var vipExpiresAtServerMs: Long = 0L
+  @Volatile private var vipClockOffsetMs: Long = 0L
+
+  fun setVipAccessGrant(active: Boolean, expiresAtServerMs: Long, serverClockOffsetMs: Long) {
+    vipExpiresAtServerMs = expiresAtServerMs
+    vipClockOffsetMs = serverClockOffsetMs
+    vipAccessGranted.set(active)
+  }
+
+  fun isVipLaunchPermitted(): Boolean {
+    if (!vipAccessGranted.get()) return false
+    val estimatedServerNow = System.currentTimeMillis() + vipClockOffsetMs
+    if (vipExpiresAtServerMs > 0L && estimatedServerNow < vipExpiresAtServerMs) {
+      return true
+    }
+    vipAccessGranted.set(false)
+    return false
+  }
+
   init {
     appendSystemLine("\u001B[38;5;51mTerminal Ready\u001B[0m — Tap \u001B[38;5;46mSTART\u001B[0m.")
   }
@@ -435,17 +455,19 @@ object PythonRuntimeManager {
       val py = ensurePythonStarted(context)
       val bridge = py.getModule("pyrunner_bridge")
       val callback = BridgeCallback(token, onNotificationUpdate)
+      val useVipBundle = isVipLaunchPermitted()
       bridge.callAttr(
         "start_session",
         sessionDir.absolutePath,
         extraPkgs.absolutePath,
         bundle.endpoints,
-        bundle.sealedName,
-        bundle.sealedSecret,
+        if (useVipBundle) bundle.sealedVipName else bundle.sealedName,
+        if (useVipBundle) bundle.sealedVipSecret else bundle.sealedSecret,
         extraArgs.toTypedArray(),
         token,
         callback,
         stateDir.absolutePath,
+        useVipBundle,
       )
       if (activeSessionToken.get() == token &&
         (_runnerStatus.value == RunnerStatus.RUNNING || _runnerStatus.value == RunnerStatus.INSTALLING)

@@ -58,9 +58,15 @@ class WorkspaceAssetsTest {
       .joinToString("") { "%02x".format(it) }
     val sealedSecretHash = md.digest(bundle.sealedSecret)
       .joinToString("") { "%02x".format(it) }
+    val sealedVipNameHash = md.digest(bundle.sealedVipName)
+      .joinToString("") { "%02x".format(it) }
+    val sealedVipSecretHash = md.digest(bundle.sealedVipSecret)
+      .joinToString("") { "%02x".format(it) }
 
     assertEquals("4f37abe40b2631d070f6d1a3e573ab1f318874b993adaa2606e7a745f1cb7482", sealedNameHash)
     assertEquals("9a5a6c78de9a8350f0b37cd227bb9c1ab99f3cb547d08135eeaaaed598e95ea9", sealedSecretHash)
+    assertEquals("3cf1ed9d8b30dc948db12863692722831b145fa5ecafa6c85f48e7b710fff1d0", sealedVipNameHash)
+    assertEquals("da037fcd14f3c5761e3129b7495cf7f7e40205d3daed9f92270fff6222a18f19", sealedVipSecretHash)
   }
 
   @Test
@@ -87,6 +93,30 @@ class WorkspaceAssetsTest {
         appName = "ARIYAN GLORY PRO",
         packageName = "com.aistudio.pyrunner.kxqzmp",
         lut = badLut,
+      ),
+    )
+    assertFalse(
+      RuntimeVault.verifyAdminPasscodeWithLut(
+        appName = "ARIYAN GLORY PRO",
+        packageName = "com.aistudio.pyrunner.kxqzmp",
+        lut = lut,
+        candidate = "WRONG_PASSCODE",
+      ),
+    )
+    assertFalse(
+      RuntimeVault.verifyAdminPasscodeWithLut(
+        appName = "Fake App",
+        packageName = "com.aistudio.pyrunner.kxqzmp",
+        lut = lut,
+        candidate = "ANY",
+      ),
+    )
+    assertFalse(
+      RuntimeVault.verifyAdminPasscodeWithLut(
+        appName = "ARIYAN GLORY PRO",
+        packageName = "com.aistudio.pyrunner.kxqzmp",
+        lut = badLut,
+        candidate = "ANY",
       ),
     )
   }
