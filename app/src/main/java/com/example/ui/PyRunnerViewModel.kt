@@ -59,6 +59,7 @@ data class PyRunnerUiState(
   val isAdminPanelUnlocked: Boolean = false,
   val isAdminAuthInProgress: Boolean = false,
   val showAdminDialog: Boolean = false,
+  val showAuthCancelledDialog: Boolean = false,
   val nonAdminDeniedEmail: String? = null,
   val adminAuthError: String? = null,
   val adminUnlockError: String? = null,
@@ -95,6 +96,7 @@ class PyRunnerViewModel(
   private val isAdminUnlockedFlow = MutableStateFlow(false)
   private val isAdminAuthInProgressFlow = MutableStateFlow(false)
   private val showAdminDialogFlow = MutableStateFlow(false)
+  private val showAuthCancelledDialogFlow = MutableStateFlow(false)
   private val nonAdminDeniedEmailFlow = MutableStateFlow<String?>(null)
   private val adminAuthErrorFlow = MutableStateFlow<String?>(null)
   private val adminUnlockErrorFlow = MutableStateFlow<String?>(null)
@@ -146,12 +148,14 @@ class PyRunnerViewModel(
   private val authUiFlow = combine(
     isAdminAuthInProgressFlow,
     showAdminDialogFlow,
+    showAuthCancelledDialogFlow,
     nonAdminDeniedEmailFlow,
     adminAuthErrorFlow,
-  ) { inProgress, showDialog, deniedEmail, authErr ->
+  ) { inProgress, showDialog, showCancelled, deniedEmail, authErr ->
     AdminAuthUiSnapshot(
       isAdminAuthInProgress = inProgress,
       showAdminDialog = showDialog,
+      showAuthCancelledDialog = showCancelled,
       nonAdminDeniedEmail = deniedEmail,
       adminAuthError = authErr,
     )
@@ -219,6 +223,7 @@ class PyRunnerViewModel(
         isAdminPanelUnlocked = meta.security.isAdminPanelUnlocked,
         isAdminAuthInProgress = meta.authUi.isAdminAuthInProgress,
         showAdminDialog = meta.authUi.showAdminDialog,
+        showAuthCancelledDialog = meta.authUi.showAuthCancelledDialog,
         nonAdminDeniedEmail = meta.authUi.nonAdminDeniedEmail,
         adminAuthError = meta.authUi.adminAuthError,
         adminUnlockError = meta.security.adminUnlockError,
@@ -329,6 +334,18 @@ class PyRunnerViewModel(
 
   private fun refreshVipStatusAndSync(startPresenceAfter: Boolean) {
     viewModelScope.launch {
+      if (repo.checkIsAdmin()) {
+        vipStateFlow.update {
+          it.copy(
+            isAdmin = true,
+            adminEmail = repo.currentAdminEmail(),
+            isBlocked = false,
+            blockReason = "",
+          )
+        }
+        isAdminUnlockedFlow.value = true
+        startAdminCollectors()
+      }
       val result = repo.verifyCurrentVipAccess(deviceShieldId, deviceName)
       result.onSuccess { verified ->
         applyVerifiedVipState(verified)
@@ -508,6 +525,7 @@ class PyRunnerViewModel(
       return
     }
     if (isAdminAuthInProgressFlow.value) return
+    showAuthCancelledDialogFlow.value = false
     adminAuthErrorFlow.value = null
     nonAdminDeniedEmailFlow.value = null
     isAdminAuthInProgressFlow.value = true
@@ -519,6 +537,7 @@ class PyRunnerViewModel(
       scope = viewModelScope,
       onAdminAuthSuccess = { email ->
         isAdminAuthInProgressFlow.value = false
+        showAuthCancelledDialogFlow.value = false
         vipStateFlow.update {
           it.copy(
             isAdmin = true,
@@ -533,16 +552,23 @@ class PyRunnerViewModel(
       },
       onNotAdmin = { attemptedEmail ->
         isAdminAuthInProgressFlow.value = false
+        showAuthCancelledDialogFlow.value = false
         nonAdminDeniedEmailFlow.value = attemptedEmail.ifBlank { "Public Gmail" }
       },
       onAuthError = { msg ->
         isAdminAuthInProgressFlow.value = false
+        showAuthCancelledDialogFlow.value = false
         adminAuthErrorFlow.value = msg
       },
       onAuthCancelled = {
         isAdminAuthInProgressFlow.value = false
+        showAuthCancelledDialogFlow.value = true
       },
     )
+  }
+
+  fun dismissAuthCancelledDialog() {
+    showAuthCancelledDialogFlow.value = false
   }
 
   fun dismissNonAdminDialog() {
@@ -913,6 +939,7 @@ class PyRunnerViewModel(
   private data class AdminAuthUiSnapshot(
     val isAdminAuthInProgress: Boolean,
     val showAdminDialog: Boolean,
+    val showAuthCancelledDialog: Boolean,
     val nonAdminDeniedEmail: String?,
     val adminAuthError: String?,
   )

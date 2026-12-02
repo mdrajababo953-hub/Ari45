@@ -164,7 +164,8 @@ import kotlinx.coroutines.launch
 fun PyRunnerScreen() {
   val context = LocalContext.current
   val application = context.applicationContext as Application
-  val credentialManager = remember(context) { CredentialManager.create(context) }
+  val activity = remember(context) { context.findActivity() }
+  val credentialManager = remember(activity, context) { CredentialManager.create(activity ?: context) }
   val viewModel: PyRunnerViewModel = viewModel(
     factory = viewModelFactory {
       initializer {
@@ -424,13 +425,67 @@ fun PyRunnerScreen() {
     )
   }
 
+  if (state.showAuthCancelledDialog) {
+    AlertDialog(
+      onDismissRequest = viewModel::dismissAuthCancelledDialog,
+      containerColor = MaterialTheme.colorScheme.surface,
+      title = {
+        Text(
+          text = stringResource(R.string.auth_retry_title),
+          style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
+          color = ElectricCyan,
+        )
+      },
+      text = {
+        Text(
+          text = stringResource(R.string.auth_retry_message),
+          style = MaterialTheme.typography.bodyMedium,
+        )
+      },
+      confirmButton = {
+        Button(
+          onClick = {
+            viewModel.dismissAuthCancelledDialog()
+            viewModel.onHeaderLoginClicked(activity ?: context, credentialManager)
+          },
+          colors = ButtonDefaults.buttonColors(
+            containerColor = ElectricCyan,
+            contentColor = Color(0xFF061018),
+          ),
+          modifier = Modifier.testTag("auth_retry_button"),
+        ) {
+          Text(stringResource(R.string.auth_retry_button))
+        }
+      },
+      dismissButton = {
+        TextButton(onClick = viewModel::dismissAuthCancelledDialog) {
+          Text(stringResource(R.string.vip_close_button))
+        }
+      },
+    )
+  }
+
   state.adminAuthError?.let { errMsg ->
     AlertDialog(
       onDismissRequest = viewModel::dismissAdminAuthError,
       containerColor = MaterialTheme.colorScheme.surface,
-      title = { Text("Google Login") },
+      title = { Text(stringResource(R.string.auth_error_title)) },
       text = { Text(errMsg, style = MaterialTheme.typography.bodyMedium) },
       confirmButton = {
+        Button(
+          onClick = {
+            viewModel.dismissAdminAuthError()
+            viewModel.onHeaderLoginClicked(activity ?: context, credentialManager)
+          },
+          colors = ButtonDefaults.buttonColors(
+            containerColor = ElectricCyan,
+            contentColor = Color(0xFF061018),
+          ),
+        ) {
+          Text(stringResource(R.string.auth_retry_button))
+        }
+      },
+      dismissButton = {
         TextButton(onClick = viewModel::dismissAdminAuthError) {
           Text(stringResource(R.string.vip_close_button))
         }

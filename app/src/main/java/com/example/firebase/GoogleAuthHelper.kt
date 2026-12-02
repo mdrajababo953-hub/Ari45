@@ -8,6 +8,8 @@ import androidx.credentials.CredentialManager
 import androidx.credentials.CustomCredential
 import androidx.credentials.GetCredentialRequest
 import androidx.credentials.exceptions.GetCredentialCancellationException
+import androidx.credentials.exceptions.GetCredentialProviderConfigurationException
+import androidx.credentials.exceptions.NoCredentialException
 import com.example.R
 import com.google.android.libraries.identity.googleid.GetSignInWithGoogleOption
 import com.google.android.libraries.identity.googleid.GoogleIdTokenCredential
@@ -67,7 +69,9 @@ fun onGoogleAdminLoginClicked(
       if (cred is CustomCredential && cred.type == TYPE_GOOGLE_ID_TOKEN_CREDENTIAL) {
         val token = GoogleIdTokenCredential.createFrom(cred.data).idToken
         Firebase.auth.signInWithCredential(GoogleAuthProvider.getCredential(token, null)).await()
-        val email = Firebase.auth.currentUser?.email.orEmpty()
+        val current = Firebase.auth.currentUser
+        val email = current?.email?.takeIf { it.isNotBlank() }
+          ?: current?.providerData?.firstOrNull { !it.email.isNullOrBlank() }?.email.orEmpty()
         val isAdmin = repo.checkIsAdmin()
         if (isAdmin) {
           onAdminAuthSuccess(email)
@@ -87,6 +91,12 @@ fun onGoogleAdminLoginClicked(
     } catch (e: GetCredentialCancellationException) {
       Log.w(AUTH_TAG, "Google Sign-In cancelled or dismissed: ${e.message}", e)
       onAuthCancelled()
+    } catch (e: NoCredentialException) {
+      Log.w(AUTH_TAG, "No Google account available for sign-in: ${e.message}", e)
+      onAuthError("ফোনে কোনো গুগল (Gmail) অ্যাকাউন্ট পাওয়া যায়নি। ফোনের Settings থেকে একটি Gmail লগইন করে আবার চেষ্টা করুন।")
+    } catch (e: GetCredentialProviderConfigurationException) {
+      Log.e(AUTH_TAG, "Credential provider configuration error: ${e.message}", e)
+      onAuthError("Google Play Services বা Credential Manager আপডেট প্রয়োজন। Play Services আপডেট করে আবার চেষ্টা করুন।")
     } catch (e: Exception) {
       Log.e(AUTH_TAG, "Google Sign-In failed", e)
       onAuthError(e.localizedMessage ?: "Google Sign-In failed. Please try again.")

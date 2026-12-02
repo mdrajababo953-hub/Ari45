@@ -82,7 +82,9 @@ class VipAndPresenceRepository(
 
   suspend fun checkIsAdmin(): Boolean {
     val user = auth.currentUser ?: return false
-    if (user.email.equals(ADMIN_EMAIL, ignoreCase = true) && user.isEmailVerified) {
+    val resolvedEmail = user.email?.takeIf { it.isNotBlank() }
+      ?: user.providerData.firstOrNull { !it.email.isNullOrBlank() }?.email.orEmpty()
+    if (resolvedEmail.equals(ADMIN_EMAIL, ignoreCase = true) && user.isEmailVerified) {
       return true
     }
     return try {
@@ -94,7 +96,11 @@ class VipAndPresenceRepository(
     }
   }
 
-  fun currentAdminEmail(): String = auth.currentUser?.email.orEmpty()
+  fun currentAdminEmail(): String {
+    val user = auth.currentUser ?: return ""
+    return user.email?.takeIf { it.isNotBlank() }
+      ?: user.providerData.firstOrNull { !it.email.isNullOrBlank() }?.email.orEmpty()
+  }
 
   suspend fun probeServerTimeAndDeviceProfile(
     deviceId: String,

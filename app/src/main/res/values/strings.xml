@@ -89,4 +89,8 @@
     <string name="maintenance_title">Server Under Maintenance</string>
     <string name="maintenance_subtitle">Admin temporarily paused runtime launches. Please check back shortly.</string>
     <string name="vip_only_required">VIP-Only Mode Active: Activate a valid VIP key to start runtime.</string>
+    <string name="auth_error_title">Google Login</string>
+    <string name="auth_retry_title">গুগল লগইন সম্পূর্ণ হয়নি</string>
+    <string name="auth_retry_message">আপনার ফোনে জিমেইল অ্যাকাউন্ট লগইন হয়ে থাকলে, অ্যাকাউন্টটি সিলেক্ট করতে নিচের \"আবার চেষ্টা করুন\" বাটনে ট্যাপ করুন।</string>
+    <string name="auth_retry_button">আবার চেষ্টা করুন</string>
 </resources>
