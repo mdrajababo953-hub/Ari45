@@ -7,7 +7,6 @@ import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -20,7 +19,6 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
@@ -32,6 +30,7 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -47,11 +46,8 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.drawscope.Stroke
-import androidx.compose.ui.graphics.drawscope.rotate
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
@@ -68,6 +64,7 @@ import androidx.compose.ui.window.DialogProperties
 import com.example.R
 import com.example.firebase.VipAccessState
 import com.example.firebase.VipFreePostRecord
+import com.example.ui.theme.CyberViolet
 import com.example.ui.theme.DeepGoldSurface
 import com.example.ui.theme.ElectricCyan
 import com.example.ui.theme.ImperialGoldBright
@@ -83,19 +80,24 @@ internal fun VipAccessDialog(
   vipState: VipAccessState,
   vipErrorMessage: String?,
   vipFreePost: VipFreePostRecord,
+  vipWingsEnabled: Boolean = true,
+  vipWelcomeNote: String = "",
   supportUrl: String = "",
+  channelUrl: String = "",
   rgbSweepBrush: Brush,
   rgbAngle: Float,
   onClearError: () -> Unit,
   onActivateKey: (String) -> Unit,
   onOpenFreePostLink: (String) -> Unit,
   onOpenSupportUrl: (String) -> Unit = {},
+  onOpenChannelUrl: (String) -> Unit = {},
   onDismiss: () -> Unit,
 ) {
   val context = LocalContext.current
   var keyInput by remember { mutableStateOf("") }
   var localEmptyError by remember { mutableStateOf<String?>(null) }
   var copiedKey by remember { mutableStateOf(false) }
+  var copiedReceipt by remember { mutableStateOf(false) }
   var copiedPostContent by remember { mutableStateOf(false) }
   val emptyMsg = stringResource(R.string.vip_empty_key)
 
@@ -123,9 +125,9 @@ internal fun VipAccessDialog(
       shadowElevation = 24.dp,
       modifier = Modifier
         .fillMaxWidth()
-        .padding(horizontal = 16.dp, vertical = 16.dp)
-        .widthIn(max = 440.dp)
-        .heightIn(max = 700.dp)
+        .padding(horizontal = 14.dp, vertical = 14.dp)
+        .widthIn(max = 460.dp)
+        .heightIn(max = 760.dp)
         .testTag("vip_access_dialog"),
     ) {
       Column(
@@ -135,54 +137,24 @@ internal fun VipAccessDialog(
           .background(
             Brush.verticalGradient(
               colors = listOf(
-                RoyalAmber.copy(alpha = 0.16f),
-                DeepGoldSurface.copy(alpha = 0.42f),
+                RoyalAmber.copy(alpha = 0.20f),
+                DeepGoldSurface.copy(alpha = 0.45f),
+                CyberViolet.copy(alpha = 0.08f),
                 Color.Transparent,
               ),
             ),
           )
-          .padding(horizontal = 18.dp, vertical = 20.dp),
+          .padding(horizontal = 16.dp, vertical = 18.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
       ) {
-        Box(
-          modifier = Modifier
-            .size(66.dp)
-            .clip(CircleShape)
-            .background(DeepGoldSurface.copy(alpha = 0.92f), CircleShape)
-            .drawBehind {
-              val outerR = (size.minDimension / 2f) - 2.dp.toPx()
-              val innerR = (outerR - 6.dp.toPx()).coerceAtLeast(1f)
-              rotate(degrees = rgbAngle, pivot = center) {
-                drawCircle(
-                  brush = rgbSweepBrush,
-                  radius = outerR,
-                  style = Stroke(width = 6.dp.toPx()),
-                  alpha = 0.28f,
-                )
-                drawCircle(
-                  brush = rgbSweepBrush,
-                  radius = outerR,
-                  style = Stroke(width = 2.2.dp.toPx()),
-                )
-                drawCircle(
-                  brush = rgbSweepBrush,
-                  radius = innerR,
-                  style = Stroke(width = 5.dp.toPx()),
-                  alpha = 0.22f,
-                )
-              }
-            },
-          contentAlignment = Alignment.Center,
-        ) {
-          Icon(
-            imageVector = AppIcons.WorkspacePremium,
-            contentDescription = stringResource(R.string.cd_vip),
-            tint = if (vipState.vipActive) ImperialGoldBright else RoyalGold,
-            modifier = Modifier.size(32.dp),
-          )
-        }
+        VipAnimatedWingsCrest(
+          isVipActive = vipState.vipActive,
+          wingsEnabled = vipWingsEnabled,
+          rgbSweepBrush = rgbSweepBrush,
+          rgbAngle = rgbAngle,
+        )
 
-        Spacer(modifier = Modifier.height(12.dp))
+        Spacer(modifier = Modifier.height(6.dp))
 
         Surface(
           color = if (vipState.vipActive) NeonEmerald.copy(alpha = 0.16f) else RoyalAmber.copy(alpha = 0.16f),
@@ -205,7 +177,7 @@ internal fun VipAccessDialog(
           )
         }
 
-        Spacer(modifier = Modifier.height(10.dp))
+        Spacer(modifier = Modifier.height(8.dp))
 
         Text(
           text = stringResource(
@@ -230,8 +202,36 @@ internal fun VipAccessDialog(
           textAlign = TextAlign.Center,
         )
 
+        if (vipWelcomeNote.isNotBlank()) {
+          Spacer(modifier = Modifier.height(10.dp))
+          Surface(
+            color = RoyalGold.copy(alpha = 0.12f),
+            shape = RoundedCornerShape(12.dp),
+            border = BorderStroke(1.dp, RoyalGold.copy(alpha = 0.45f)),
+            modifier = Modifier.fillMaxWidth(),
+          ) {
+            Row(
+              modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+              verticalAlignment = Alignment.CenterVertically,
+              horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+              Icon(
+                imageVector = AppIcons.AutoAwesome,
+                contentDescription = null,
+                tint = ImperialGoldBright,
+                modifier = Modifier.size(16.dp),
+              )
+              Text(
+                text = vipWelcomeNote,
+                style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                color = ImperialGoldBright,
+              )
+            }
+          }
+        }
+
         if (vipFreePost.hasVisiblePost) {
-          Spacer(modifier = Modifier.height(14.dp))
+          Spacer(modifier = Modifier.height(12.dp))
           VipFreePostBannerCard(
             post = vipFreePost,
             copied = copiedPostContent,
@@ -243,13 +243,16 @@ internal fun VipAccessDialog(
           )
         }
 
-        Spacer(modifier = Modifier.height(14.dp))
+        Spacer(modifier = Modifier.height(12.dp))
 
         if (vipState.vipActive) {
+          val totalSec = vipState.totalDurationSeconds.takeIf { it > 0L } ?: 86_400L
+          val ratio = (vipState.remainingSeconds.toFloat() / totalSec.toFloat()).coerceIn(0.02f, 1f)
+
           Surface(
             color = MaterialTheme.colorScheme.surfaceContainerLowest,
             shape = RoundedCornerShape(16.dp),
-            border = BorderStroke(1.2.dp, RoyalGold.copy(alpha = 0.45f)),
+            border = BorderStroke(1.3.dp, RoyalGold.copy(alpha = 0.5f)),
             modifier = Modifier.fillMaxWidth(),
           ) {
             Column(
@@ -286,6 +289,16 @@ internal fun VipAccessDialog(
                   modifier = Modifier.testTag("vip_countdown_text"),
                 )
               }
+
+              LinearProgressIndicator(
+                progress = { ratio },
+                color = ImperialGoldBright,
+                trackColor = RoyalGold.copy(alpha = 0.16f),
+                modifier = Modifier
+                  .fillMaxWidth()
+                  .height(6.dp)
+                  .clip(RoundedCornerShape(999.dp)),
+              )
 
               Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -356,8 +369,44 @@ internal fun VipAccessDialog(
                   color = ElectricCyan,
                 )
               }
+
+              OutlinedButton(
+                onClick = {
+                  val receipt = buildString {
+                    appendLine("ARIYAN GLORY PRO · VIP RECEIPT")
+                    appendLine("Status: ACTIVE")
+                    appendLine("Key: ${vipState.activeKey}")
+                    appendLine("Remaining: ${formatVipCountdown(vipState.remainingSeconds)}")
+                    appendLine("Device: ${vipState.deviceName} (${vipState.deviceShieldId.take(12).uppercase()})")
+                  }
+                  copyText(context, "VIP Pass Receipt", receipt)
+                  copiedReceipt = true
+                },
+                shape = RoundedCornerShape(999.dp),
+                border = BorderStroke(1.dp, (if (copiedReceipt) NeonEmerald else RoyalGold).copy(alpha = 0.6f)),
+                colors = ButtonDefaults.outlinedButtonColors(
+                  contentColor = if (copiedReceipt) NeonEmerald else RoyalGold,
+                ),
+                modifier = Modifier
+                  .fillMaxWidth()
+                  .height(44.dp),
+              ) {
+                Icon(
+                  imageVector = if (copiedReceipt) Icons.Default.Check else AppIcons.ContentCopy,
+                  contentDescription = null,
+                  modifier = Modifier.size(15.dp),
+                )
+                Spacer(modifier = Modifier.width(6.dp))
+                Text(
+                  text = if (copiedReceipt) "Pass Receipt Copied" else "Copy VIP Pass Receipt",
+                  style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
+                )
+              }
             }
           }
+
+          Spacer(modifier = Modifier.height(12.dp))
+          VipExclusivePerksGrid(vipActive = true)
         } else {
           Surface(
             color = MaterialTheme.colorScheme.surfaceContainerLowest,
@@ -471,7 +520,7 @@ internal fun VipAccessDialog(
             }
           }
 
-          Spacer(modifier = Modifier.height(16.dp))
+          Spacer(modifier = Modifier.height(14.dp))
 
           Button(
             onClick = verifyAttempt,
@@ -513,34 +562,63 @@ internal fun VipAccessDialog(
               )
             }
           }
+
+          Spacer(modifier = Modifier.height(14.dp))
+          VipExclusivePerksGrid(vipActive = false)
         }
 
-        if (supportUrl.isNotBlank()) {
-          Spacer(modifier = Modifier.height(10.dp))
-          OutlinedButton(
-            onClick = { onOpenSupportUrl(supportUrl) },
-            shape = RoundedCornerShape(999.dp),
-            border = BorderStroke(1.dp, ElectricCyan.copy(alpha = 0.6f)),
-            colors = ButtonDefaults.outlinedButtonColors(contentColor = ElectricCyan),
-            modifier = Modifier
-              .fillMaxWidth()
-              .height(48.dp)
-              .testTag("vip_support_button"),
+        if (channelUrl.isNotBlank() || supportUrl.isNotBlank()) {
+          Spacer(modifier = Modifier.height(12.dp))
+          Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
           ) {
-            Icon(
-              imageVector = AppIcons.HeadsetMic,
-              contentDescription = null,
-              modifier = Modifier.size(16.dp),
-            )
-            Spacer(modifier = Modifier.width(6.dp))
-            Text(
-              text = "Contact Admin Support",
-              style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
-            )
+            if (channelUrl.isNotBlank()) {
+              OutlinedButton(
+                onClick = { onOpenChannelUrl(channelUrl) },
+                shape = RoundedCornerShape(999.dp),
+                border = BorderStroke(1.dp, NeonEmerald.copy(alpha = 0.65f)),
+                colors = ButtonDefaults.outlinedButtonColors(contentColor = NeonEmerald),
+                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
+                modifier = Modifier
+                  .weight(1f)
+                  .height(48.dp)
+                  .testTag("vip_channel_button"),
+              ) {
+                Icon(imageVector = AppIcons.Campaign, contentDescription = null, modifier = Modifier.size(15.dp))
+                Spacer(modifier = Modifier.width(5.dp))
+                Text(
+                  text = "Official Channel",
+                  style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                  maxLines = 1,
+                )
+              }
+            }
+            if (supportUrl.isNotBlank()) {
+              OutlinedButton(
+                onClick = { onOpenSupportUrl(supportUrl) },
+                shape = RoundedCornerShape(999.dp),
+                border = BorderStroke(1.dp, ElectricCyan.copy(alpha = 0.65f)),
+                colors = ButtonDefaults.outlinedButtonColors(contentColor = ElectricCyan),
+                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
+                modifier = Modifier
+                  .weight(1f)
+                  .height(48.dp)
+                  .testTag("vip_support_button"),
+              ) {
+                Icon(imageVector = AppIcons.HeadsetMic, contentDescription = null, modifier = Modifier.size(15.dp))
+                Spacer(modifier = Modifier.width(5.dp))
+                Text(
+                  text = "Admin Support",
+                  style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                  maxLines = 1,
+                )
+              }
+            }
           }
         }
 
-        Spacer(modifier = Modifier.height(8.dp))
+        Spacer(modifier = Modifier.height(6.dp))
 
         TextButton(
           onClick = onDismiss,

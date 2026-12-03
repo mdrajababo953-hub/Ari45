@@ -491,15 +491,30 @@ test("Global app_config enforces safe forceUpdateUrl, terminalInputLocked, and r
       maintenanceMessage: "Scheduled upgrade at midnight",
       vipOnlyLaunch: true,
       terminalInputLocked: true,
+      blockNewRedemptions: false,
+      allowDismissUpdate: false,
+      forceUpdateTitle: "Mandatory Core Update",
       announcement: "Server VIP Lock Enabled",
       bannerAccent: "CYAN",
       forceUpdateUrl: "https://t.me/ariyan_glory_pro",
       supportUrl: "https://t.me/ariyan_support",
+      channelUrl: "https://t.me/ariyan_channel",
       appTitleOverride: "ARIYAN STUDIO PRO",
       appSubtitleOverride: "VIP CLOUD ENGINE",
       terminalFontSizeSp: 11,
       maxTerminalLines: 1000,
+      terminalLineSpacing: "RELAXED",
+      showLineNumbers: true,
+      terminalWordWrap: true,
+      showCopyLogBtn: true,
+      confirmDeleteAccount: true,
       lightingMode: "TURBO",
+      vipWingsEnabled: true,
+      vipWelcomeNote: "Welcome to Royal VIP Lounge",
+      macro1Label: "Auto Start",
+      macro1Command: "1",
+      macro2Label: "Status",
+      macro2Command: "2",
       showLiveCounter: true,
       allowFloatingWindow: true,
       showQuickMacros: true,
@@ -507,6 +522,35 @@ test("Global app_config enforces safe forceUpdateUrl, terminalInputLocked, and r
       autoScrollTerminal: true,
       autoClearOnRestart: true,
       compactHeaderMode: false,
+      updatedAt: past,
+    })
+  );
+
+  // Hourly key creation (e.g., 3 hours) & invalid 0-hour key rejection
+  await assertSucceeds(
+    adminDb().collection("vip_keys").doc("HOURLY-3H-VIP").set({
+      active: true,
+      deleted: false,
+      durationDays: 1,
+      durationHours: 3,
+      maxUsers: 5,
+      usedCount: 0,
+      used: false,
+      note: "3-hour trial pass",
+      createdAt: past,
+      updatedAt: past,
+    })
+  );
+  await assertFails(
+    adminDb().collection("vip_keys").doc("BAD-0H-VIP").set({
+      active: true,
+      deleted: false,
+      durationDays: 1,
+      durationHours: 0,
+      maxUsers: 1,
+      usedCount: 0,
+      used: false,
+      createdAt: past,
       updatedAt: past,
     })
   );

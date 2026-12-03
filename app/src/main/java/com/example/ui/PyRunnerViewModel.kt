@@ -22,6 +22,7 @@ import com.example.firebase.VipAndPresenceRepository
 import com.example.firebase.VipFreePostRecord
 import com.example.firebase.VipKeyRecord
 import com.example.firebase.consumePendingGoogleAuthIfAny
+import com.example.firebase.formatKeyDurationHours
 import com.example.firebase.onGoogleAdminBrowserLoginClicked
 import com.example.firebase.onGoogleAdminLoginClicked
 import com.example.firebase.signOutFromFirebase
@@ -239,8 +240,13 @@ class PyRunnerViewModel(
       val localUpdateUrl = values[5] as String?
       val meta = values[6] as FirebaseMetaSnapshot
       val dismissedServerUrl = values[7] as String?
-      val serverUpdateUrl = meta.configSnapshot.globalConfig.forceUpdateUrl
-        .takeIf { it.isNotBlank() && !meta.vipState.isAdmin && it != dismissedServerUrl }
+      val cfg = meta.configSnapshot.globalConfig
+      val serverUpdateUrl = cfg.forceUpdateUrl
+        .takeIf {
+          it.isNotBlank() &&
+            !meta.vipState.isAdmin &&
+            (!cfg.allowDismissUpdate || it != dismissedServerUrl)
+        }
       val effectiveUpdateUrl = localUpdateUrl?.takeIf { it.isNotBlank() } ?: serverUpdateUrl
       PyRunnerUiState(
         runnerStatus = base.runnerStatus,
@@ -468,6 +474,7 @@ class PyRunnerViewModel(
         activeKey = "",
         expiresAtServerMs = 0L,
         remainingSeconds = 0L,
+        totalDurationSeconds = 0L,
       )
     }
   }
@@ -1039,7 +1046,12 @@ class PyRunnerViewModel(
     vipErrorFlow.value = null
     vipStateFlow.update { it.copy(isVerifying = true) }
     viewModelScope.launch {
-      val result = repo.activateVipKey(clean, deviceShieldId, deviceName)
+      val result = repo.activateVipKey(
+        rawKey = clean,
+        deviceId = deviceShieldId,
+        deviceName = deviceName,
+        pauseNewRedemptions = globalConfigFlow.value.blockNewRedemptions,
+      )
       result.onSuccess { activated ->
         vipStateFlow.value = activated.copy(isVerifying = false)
         applyVerifiedVipState(activated)
@@ -1065,7 +1077,8 @@ class PyRunnerViewModel(
 
   fun adminCreateKey(
     customKey: String,
-    durationDays: Int,
+    keyPrefix: String,
+    totalHours: Int,
     maxUsers: Int,
     note: String,
   ) {
@@ -1073,12 +1086,14 @@ class PyRunnerViewModel(
     viewModelScope.launch {
       val res = repo.createAdminVipKey(
         customKey = customKey,
-        durationDays = durationDays,
+        keyPrefix = keyPrefix,
+        durationHours = totalHours,
         maxUsers = maxUsers,
         note = note,
       )
       res.onSuccess { createdKey ->
-        adminNoticeFlow.value = "Created ${durationDays}D · $maxUsers users: $createdKey"
+        val label = formatKeyDurationHours(totalHours.toLong())
+        adminNoticeFlow.value = "Created $label · $maxUsers users: $createdKey"
       }.onFailure { err ->
         adminNoticeFlow.value = err.localizedMessage ?: "Failed to create key"
       }
@@ -1087,7 +1102,8 @@ class PyRunnerViewModel(
 
   fun adminBulkCreateKeys(
     count: Int,
-    durationDays: Int,
+    keyPrefix: String,
+    totalHours: Int,
     maxUsers: Int,
     note: String,
   ) {
@@ -1095,7 +1111,8 @@ class PyRunnerViewModel(
     viewModelScope.launch {
       val res = repo.bulkCreateAdminVipKeys(
         count = count,
-        durationDays = durationDays,
+        keyPrefix = keyPrefix,
+        durationHours = totalHours,
         maxUsers = maxUsers,
         note = note,
       )
@@ -1103,7 +1120,8 @@ class PyRunnerViewModel(
         val joined = createdKeys.joinToString("\n")
         val cm = app.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
         cm?.setPrimaryClip(ClipData.newPlainText("VIP Keys", joined))
-        adminNoticeFlow.value = "Created & copied ${createdKeys.size} keys (${durationDays}D · $maxUsers users)"
+        val label = formatKeyDurationHours(totalHours.toLong())
+        adminNoticeFlow.value = "Created & copied ${createdKeys.size} keys ($label · $maxUsers users)"
       }.onFailure { err ->
         adminNoticeFlow.value = err.localizedMessage ?: "Bulk generation failed"
       }
@@ -1135,14 +1153,28 @@ class PyRunnerViewModel(
     }
   }
 
-  fun adminExtendKeyDays(keyId: String, extraDays: Int) {
+  fun adminExtendKeyHours(keyId: String, extraHours: Int) {
     viewModelScope.launch {
-      repo.extendAdminVipKeyDays(keyId, extraDays).onSuccess { nextDays ->
-        adminNoticeFlow.value = "Extended $keyId -> ${nextDays}D"
+      repo.extendAdminVipKeyHours(keyId, extraHours).onSuccess { nextHours ->
+        adminNoticeFlow.value = "Extended $keyId -> ${formatKeyDurationHours(nextHours)}"
       }.onFailure { err ->
         adminNoticeFlow.value = err.localizedMessage ?: "Failed to extend key"
       }
     }
+  }
+
+  fun adminIncreaseKeySlots(keyId: String, extraSlots: Int) {
+    viewModelScope.launch {
+      repo.increaseAdminKeySlots(keyId, extraSlots).onSuccess { nextMax ->
+        adminNoticeFlow.value = "Expanded $keyId limit -> $nextMax users"
+      }.onFailure { err ->
+        adminNoticeFlow.value = err.localizedMessage ?: "Failed to increase slots"
+      }
+    }
+  }
+
+  fun showAdminNotice(message: String) {
+    adminNoticeFlow.value = message
   }
 
   fun adminPublishVipFreePost(
@@ -1318,10 +1350,14 @@ class PyRunnerViewModel(
   }
 
   fun dismissUpdatePrompt() {
-    PythonRuntimeManager.dismissUpdatePrompt()
-    val srvUrl = globalConfigFlow.value.forceUpdateUrl
-    if (srvUrl.isNotBlank()) {
-      dismissedServerUpdateUrlFlow.value = srvUrl
+    if (PythonRuntimeManager.updateTelegramUrl.value != null) {
+      PythonRuntimeManager.dismissUpdatePrompt()
+    }
+    if (globalConfigFlow.value.allowDismissUpdate || vipStateFlow.value.isAdmin) {
+      val srvUrl = globalConfigFlow.value.forceUpdateUrl
+      if (srvUrl.isNotBlank()) {
+        dismissedServerUpdateUrlFlow.value = srvUrl
+      }
     }
   }
 

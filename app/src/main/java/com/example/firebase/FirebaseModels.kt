@@ -38,8 +38,14 @@ data class VipKeyRecord(
   @ServerTimestamp val createdAt: Timestamp? = null,
   @ServerTimestamp val updatedAt: Timestamp? = null,
 ) {
+  val effectiveHours: Long
+    get() = if (durationHours > 0L) durationHours.coerceIn(1L, 8760L) else (durationDays.coerceIn(1, 365).toLong() * 24L)
+
   val effectiveDays: Int
-    get() = if (durationDays >= 1) durationDays else ((durationHours + 23L) / 24L).toInt().coerceAtLeast(1)
+    get() = ((effectiveHours + 23L) / 24L).toInt().coerceAtLeast(1)
+
+  val formattedDuration: String
+    get() = formatKeyDurationHours(effectiveHours)
 
   val effectiveMaxUsers: Int
     get() = maxUsers.coerceAtLeast(1)
@@ -49,6 +55,17 @@ data class VipKeyRecord(
 
   val isSlotsExhausted: Boolean
     get() = effectiveUsedCount >= effectiveMaxUsers || (used && maxUsers <= 1)
+}
+
+fun formatKeyDurationHours(totalHours: Long): String {
+  val h = totalHours.coerceIn(1L, 8760L)
+  val days = h / 24L
+  val remHours = h % 24L
+  return when {
+    days <= 0L -> "${h}H"
+    remHours == 0L -> "${days}D"
+    else -> "${days}D ${remHours}H"
+  }
 }
 
 @Keep
@@ -115,15 +132,30 @@ data class GlobalAppConfigRecord(
   val maintenanceMessage: String = "",
   val vipOnlyLaunch: Boolean = false,
   val terminalInputLocked: Boolean = false,
+  val blockNewRedemptions: Boolean = false,
+  val allowDismissUpdate: Boolean = true,
+  val forceUpdateTitle: String = "",
   val announcement: String = "",
   val bannerAccent: String = "GOLD",
   val forceUpdateUrl: String = "",
   val supportUrl: String = "",
+  val channelUrl: String = "",
   val appTitleOverride: String = "",
   val appSubtitleOverride: String = "",
   val terminalFontSizeSp: Int = 9,
   val maxTerminalLines: Int = 450,
+  val terminalLineSpacing: String = "NORMAL",
+  val showLineNumbers: Boolean = false,
+  val terminalWordWrap: Boolean = false,
+  val showCopyLogBtn: Boolean = true,
+  val confirmDeleteAccount: Boolean = true,
   val lightingMode: String = "STANDARD",
+  val vipWingsEnabled: Boolean = true,
+  val vipWelcomeNote: String = "",
+  val macro1Label: String = "Input 1",
+  val macro1Command: String = "1",
+  val macro2Label: String = "Input 2",
+  val macro2Command: String = "2",
   val showLiveCounter: Boolean = true,
   val allowFloatingWindow: Boolean = true,
   val showQuickMacros: Boolean = true,
@@ -179,6 +211,7 @@ data class VipAccessState(
   val activeKey: String = "",
   val expiresAtServerMs: Long = 0L,
   val remainingSeconds: Long = 0L,
+  val totalDurationSeconds: Long = 0L,
   val isAdmin: Boolean = false,
   val isGoogleAdmin: Boolean = false,
   val adminEmail: String = "",

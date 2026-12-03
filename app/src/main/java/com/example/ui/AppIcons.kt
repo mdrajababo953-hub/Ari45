@@ -297,4 +297,39 @@ object AppIcons {
       "M11 21h-1l1 -7H7.5c-0.58 0 -0.57 -0.32 -0.38 -0.66c0.19 -0.34 0.05 -0.08 0.07 -0.12C8.48 10.94 10.42 7.54 13 3h1l-1 7h3.5c0.49 0 0.56 0.33 0.47 0.51l-0.07 0.15C12.96 17.55 11 21 11 21Z",
     )
   }
+  val Star: ImageVector by lazy {
+    vectorIcon(
+      "Star",
+      false,
+      "M12 17.27L18.18 21l-1.64 -7.03L22 9.24l-7.19 -0.61L12 2L9.19 8.63L2 9.24l5.46 4.73L5.82 21Z",
+    )
+  }
+  val AccessTime: ImageVector by lazy {
+    vectorIcon(
+      "AccessTime",
+      false,
+      "M11.99 2C6.47 2 2 6.48 2 12s4.47 10 9.99 10C17.52 22 22 17.52 22 12S17.52 2 11.99 2ZM12 20c-4.42 0 -8 -3.58 -8 -8s3.58 -8 8 -8s8 3.58 8 8s-3.58 8 -8 8ZM12.5 7H11v6l5.25 3.15l0.75 -1.23l-4.5 -2.67Z",
+    )
+  }
+  val GroupAdd: ImageVector by lazy {
+    vectorIcon(
+      "GroupAdd",
+      false,
+      "M8 10H5V7H3v3H0v2h3v3h2v-3h3v-2ZM15 12c2.21 0 4 -1.79 4 -4s-1.79 -4 -4 -4c-0.47 0 -0.91 0.1 -1.33 0.24C14.5 5.27 15 6.58 15 8s-0.5 2.73 -1.33 3.76C14.09 11.9 14.53 12 15 12ZM9 12c2.21 0 4 -1.79 4 -4s-1.79 -4 -4 -4s-4 1.79 -4 4s1.79 4 4 4ZM16.62 13.16C17.45 13.89 18 14.84 18 16v2h6v-2c0 -1.94 -3.11 -3.11 -7.38 -2.84ZM9 13c-2.67 0 -8 1.34 -8 4v2h16v-2c0 -2.66 -5.33 -4 -8 -4Z",
+    )
+  }
+  val FormatListNumbered: ImageVector by lazy {
+    vectorIcon(
+      "FormatListNumbered",
+      false,
+      "M2 17h2v0.5H3v1h1v0.5H2v1h3v-4H2v1ZM3 8h1V4H2v1h1v3ZM2 11h1.8L2 13.1v0.9h3v-1H3.2L5 10.9V10H2v1ZM7 5v2h14V5H7ZM7 19h14v-2H7v2ZM7 13h14v-2H7v2Z",
+    )
+  }
+  val WrapText: ImageVector by lazy {
+    vectorIcon(
+      "WrapText",
+      true,
+      "M4 19h6v-2H4v2ZM20 5H4v2h16V5ZM17 11H4v2h13.25c1.1 0 2 0.9 2 2s-0.9 2 -2 2H15v-2l-3 3l3 3v-2h2c2.21 0 4 -1.79 4 -4s-1.79 -4 -4 -4Z",
+    )
+  }
 }

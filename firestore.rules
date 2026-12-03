@@ -240,6 +240,9 @@ service cloud.firestore {
              (!('maintenanceMessage' in data) || (data.maintenanceMessage is string && data.maintenanceMessage.size() <= 200)) &&
              (!('vipOnlyLaunch' in data) || data.vipOnlyLaunch is bool) &&
              (!('terminalInputLocked' in data) || data.terminalInputLocked is bool) &&
+             (!('blockNewRedemptions' in data) || data.blockNewRedemptions is bool) &&
+             (!('allowDismissUpdate' in data) || data.allowDismissUpdate is bool) &&
+             (!('forceUpdateTitle' in data) || (data.forceUpdateTitle is string && data.forceUpdateTitle.size() <= 80)) &&
              (!('announcement' in data) || (data.announcement is string && data.announcement.size() <= 300)) &&
              (!('bannerAccent' in data) || data.bannerAccent in ['GOLD', 'CYAN', 'EMERALD', 'CRIMSON']) &&
              (!('forceUpdateUrl' in data) || (
@@ -252,11 +255,27 @@ service cloud.firestore {
                data.supportUrl.size() <= 500 &&
                (data.supportUrl == '' || data.supportUrl.matches('^https?://.+'))
              )) &&
+             (!('channelUrl' in data) || (
+               data.channelUrl is string &&
+               data.channelUrl.size() <= 500 &&
+               (data.channelUrl == '' || data.channelUrl.matches('^https?://.+'))
+             )) &&
              (!('appTitleOverride' in data) || (data.appTitleOverride is string && data.appTitleOverride.size() <= 40)) &&
              (!('appSubtitleOverride' in data) || (data.appSubtitleOverride is string && data.appSubtitleOverride.size() <= 60)) &&
              (!('terminalFontSizeSp' in data) || (data.terminalFontSizeSp is int && data.terminalFontSizeSp >= 8 && data.terminalFontSizeSp <= 16)) &&
              (!('maxTerminalLines' in data) || (data.maxTerminalLines is int && data.maxTerminalLines >= 100 && data.maxTerminalLines <= 2000)) &&
+             (!('terminalLineSpacing' in data) || data.terminalLineSpacing in ['COMPACT', 'NORMAL', 'RELAXED']) &&
+             (!('showLineNumbers' in data) || data.showLineNumbers is bool) &&
+             (!('terminalWordWrap' in data) || data.terminalWordWrap is bool) &&
+             (!('showCopyLogBtn' in data) || data.showCopyLogBtn is bool) &&
+             (!('confirmDeleteAccount' in data) || data.confirmDeleteAccount is bool) &&
              (!('lightingMode' in data) || data.lightingMode in ['OFF', 'SUBTLE', 'STANDARD', 'TURBO']) &&
+             (!('vipWingsEnabled' in data) || data.vipWingsEnabled is bool) &&
+             (!('vipWelcomeNote' in data) || (data.vipWelcomeNote is string && data.vipWelcomeNote.size() <= 160)) &&
+             (!('macro1Label' in data) || (data.macro1Label is string && data.macro1Label.size() <= 24)) &&
+             (!('macro1Command' in data) || (data.macro1Command is string && data.macro1Command.size() <= 64)) &&
+             (!('macro2Label' in data) || (data.macro2Label is string && data.macro2Label.size() <= 24)) &&
+             (!('macro2Command' in data) || (data.macro2Command is string && data.macro2Command.size() <= 64)) &&
              (!('showLiveCounter' in data) || data.showLiveCounter is bool) &&
              (!('allowFloatingWindow' in data) || data.allowFloatingWindow is bool) &&
              (!('showQuickMacros' in data) || data.showQuickMacros is bool) &&
@@ -528,9 +547,14 @@ service cloud.firestore {
                                incoming().keys().hasAll(['updatedAt']) &&
                                incoming().keys().hasOnly([
                                  'maintenanceMode', 'maintenanceMessage', 'vipOnlyLaunch', 'terminalInputLocked',
-                                 'announcement', 'bannerAccent', 'forceUpdateUrl', 'supportUrl',
+                                 'blockNewRedemptions', 'allowDismissUpdate', 'forceUpdateTitle',
+                                 'announcement', 'bannerAccent', 'forceUpdateUrl', 'supportUrl', 'channelUrl',
                                  'appTitleOverride', 'appSubtitleOverride', 'terminalFontSizeSp', 'maxTerminalLines',
-                                 'lightingMode', 'showLiveCounter', 'allowFloatingWindow', 'showQuickMacros',
+                                 'terminalLineSpacing', 'showLineNumbers', 'terminalWordWrap',
+                                 'showCopyLogBtn', 'confirmDeleteAccount',
+                                 'lightingMode', 'vipWingsEnabled', 'vipWelcomeNote',
+                                 'macro1Label', 'macro1Command', 'macro2Label', 'macro2Command',
+                                 'showLiveCounter', 'allowFloatingWindow', 'showQuickMacros',
                                  'showDeleteAccountBtn', 'autoScrollTerminal', 'autoClearOnRestart', 'compactHeaderMode',
                                  'lastOpId', 'updatedAt'
                                ]) &&

@@ -47,6 +47,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
@@ -327,8 +328,11 @@ fun PyRunnerScreen() {
   }
 
   state.updateTelegramUrl?.let { updateUrl ->
+    val allowDismiss = state.globalConfig.allowDismissUpdate || state.vipState.isAdmin
     PremiumUpdateDialog(
       updateUrl = updateUrl,
+      customTitle = state.globalConfig.forceUpdateTitle,
+      allowDismiss = allowDismiss,
       neonEdgeBrush = neonEdgeBrush,
       onOpenLink = { openSafeExternalUrl(updateUrl) },
       onDismiss = viewModel::dismissUpdatePrompt,
@@ -340,13 +344,17 @@ fun PyRunnerScreen() {
       vipState = state.vipState,
       vipErrorMessage = state.vipErrorMessage,
       vipFreePost = state.vipFreePost,
+      vipWingsEnabled = state.globalConfig.vipWingsEnabled,
+      vipWelcomeNote = state.globalConfig.vipWelcomeNote,
       supportUrl = state.globalConfig.supportUrl,
+      channelUrl = state.globalConfig.channelUrl,
       rgbSweepBrush = rgbSweepBrush,
       rgbAngle = rgbAngle,
       onClearError = viewModel::clearVipError,
       onActivateKey = viewModel::activateVipKey,
       onOpenFreePostLink = openSafeExternalUrl,
       onOpenSupportUrl = openSafeExternalUrl,
+      onOpenChannelUrl = openSafeExternalUrl,
       onDismiss = {
         viewModel.clearVipError()
         showVipDialog = false
@@ -576,8 +584,10 @@ fun PyRunnerScreen() {
       onCreateKey = viewModel::adminCreateKey,
       onBulkCreateKeys = viewModel::adminBulkCreateKeys,
       onToggleKey = viewModel::adminToggleKey,
-      onExtendKeyDays = viewModel::adminExtendKeyDays,
+      onExtendKeyHours = viewModel::adminExtendKeyHours,
+      onIncreaseKeySlots = viewModel::adminIncreaseKeySlots,
       onDeleteKey = viewModel::adminDeleteKey,
+      onShowNotice = viewModel::showAdminNotice,
       onPublishVipFreePost = viewModel::adminPublishVipFreePost,
       onRevokeDeviceVip = viewModel::adminRevokeDeviceVip,
       onBlockDevice = viewModel::adminBlockDevice,
@@ -824,6 +834,11 @@ fun PyRunnerScreen() {
               isInputLocked = isInputLocked,
               showQuickMacros = state.globalConfig.showQuickMacros,
               allowFloatingWindow = allowFloat,
+              vipWingsEnabled = state.globalConfig.vipWingsEnabled,
+              macro1Label = state.globalConfig.macro1Label,
+              macro1Command = state.globalConfig.macro1Command,
+              macro2Label = state.globalConfig.macro2Label,
+              macro2Command = state.globalConfig.macro2Command,
               neonBrush = neonEdgeBrush,
               onQuickInput = viewModel::sendQuickInput,
               onClearConsole = viewModel::clearConsole,
@@ -836,6 +851,11 @@ fun PyRunnerScreen() {
             status = state.runnerStatus,
             isVip = isVip,
             terminalFontSizeSp = state.globalConfig.terminalFontSizeSp.coerceIn(8, 16),
+            terminalLineSpacing = state.globalConfig.terminalLineSpacing,
+            showLineNumbers = state.globalConfig.showLineNumbers,
+            terminalWordWrap = state.globalConfig.terminalWordWrap,
+            showCopyLogBtn = state.globalConfig.showCopyLogBtn,
+            confirmDeleteAccount = state.globalConfig.confirmDeleteAccount,
             autoScrollTerminal = state.globalConfig.autoScrollTerminal,
             allowFloatingWindow = allowFloat,
             showDeleteAccountBtn = state.globalConfig.showDeleteAccountBtn,
@@ -1278,6 +1298,11 @@ private fun VipUltraCommandDeck(
   isInputLocked: Boolean,
   showQuickMacros: Boolean,
   allowFloatingWindow: Boolean,
+  vipWingsEnabled: Boolean,
+  macro1Label: String,
+  macro1Command: String,
+  macro2Label: String,
+  macro2Command: String,
   neonBrush: Brush,
   onQuickInput: (String) -> Unit,
   onClearConsole: () -> Unit,
@@ -1304,8 +1329,12 @@ private fun VipUltraCommandDeck(
       ) {
         Row(
           verticalAlignment = Alignment.CenterVertically,
-          horizontalArrangement = Arrangement.spacedBy(6.dp),
+          horizontalArrangement = Arrangement.spacedBy(4.dp),
+          modifier = Modifier.weight(1f),
         ) {
+          if (vipWingsEnabled) {
+            VipMiniWingFlourish(isLeft = true)
+          }
           Icon(
             imageVector = AppIcons.WorkspacePremium,
             contentDescription = null,
@@ -1320,7 +1349,11 @@ private fun VipUltraCommandDeck(
             color = RoyalGold,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f, fill = false),
           )
+          if (vipWingsEnabled) {
+            VipMiniWingFlourish(isLeft = false)
+          }
         }
 
         Row(
@@ -1370,14 +1403,14 @@ private fun VipUltraCommandDeck(
           verticalAlignment = Alignment.CenterVertically,
         ) {
           VipMacroPill(
-            label = "Input 1",
+            label = macro1Label.ifBlank { "Input 1" },
             enabled = isRunningOrInstalling && !isInputLocked,
-            onClick = { onQuickInput("1") },
+            onClick = { onQuickInput(macro1Command.ifBlank { "1" }) },
           )
           VipMacroPill(
-            label = "Input 2",
+            label = macro2Label.ifBlank { "Input 2" },
             enabled = isRunningOrInstalling && !isInputLocked,
-            onClick = { onQuickInput("2") },
+            onClick = { onQuickInput(macro2Command.ifBlank { "2" }) },
           )
           VipMacroPill(
             label = stringResource(R.string.quick_enter),
@@ -1582,6 +1615,11 @@ private fun CyberTerminalStage(
   status: RunnerStatus,
   isVip: Boolean,
   terminalFontSizeSp: Int,
+  terminalLineSpacing: String,
+  showLineNumbers: Boolean,
+  terminalWordWrap: Boolean,
+  showCopyLogBtn: Boolean,
+  confirmDeleteAccount: Boolean,
   autoScrollTerminal: Boolean,
   allowFloatingWindow: Boolean,
   showDeleteAccountBtn: Boolean,
@@ -1596,9 +1634,41 @@ private fun CyberTerminalStage(
   onDeleteAccounts: () -> Unit,
   modifier: Modifier = Modifier,
 ) {
+  val context = LocalContext.current
   val listState = rememberLazyListState()
   val hScrollState = rememberScrollState()
   val coroutineScope = rememberCoroutineScope()
+  var copiedLogs by remember { mutableStateOf(false) }
+  var showDeleteConfirm by remember { mutableStateOf(false) }
+
+  LaunchedEffect(copiedLogs) {
+    if (copiedLogs) {
+      kotlinx.coroutines.delay(1800L)
+      copiedLogs = false
+    }
+  }
+
+  if (showDeleteConfirm) {
+    AlertDialog(
+      onDismissRequest = { showDeleteConfirm = false },
+      containerColor = MaterialTheme.colorScheme.surface,
+      title = { Text("Delete Account Data?", color = SignalCrimson) },
+      text = { Text("This clears the saved accounts file inside the Python workspace.", style = MaterialTheme.typography.bodyMedium) },
+      confirmButton = {
+        Button(
+          onClick = {
+            showDeleteConfirm = false
+            onDeleteAccounts()
+          },
+          colors = ButtonDefaults.buttonColors(containerColor = SignalCrimson, contentColor = Color.White),
+        ) { Text("Delete") }
+      },
+      dismissButton = {
+        TextButton(onClick = { showDeleteConfirm = false }) { Text("Cancel") }
+      },
+    )
+  }
+
   val isAtBottom by remember {
     derivedStateOf {
       val info = listState.layoutInfo
@@ -1682,9 +1752,31 @@ private fun CyberTerminalStage(
             style = MaterialTheme.typography.labelSmall.copy(fontSize = 9.5.sp, fontWeight = FontWeight.Bold),
             color = if (status == RunnerStatus.RUNNING) NeonEmerald else if (isVip) RoyalGold else ElectricCyan,
           )
+          if (showCopyLogBtn && lines.isNotEmpty()) {
+            IconButton(
+              onClick = {
+                val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                val joined = lines.joinToString("\n") { it.rawText }
+                cm?.setPrimaryClip(ClipData.newPlainText("Console Output", joined))
+                copiedLogs = true
+              },
+              modifier = Modifier
+                .size(48.dp)
+                .testTag("copy_console_button"),
+            ) {
+              Icon(
+                imageVector = if (copiedLogs) Icons.Default.Check else AppIcons.ContentCopy,
+                contentDescription = "Copy console output",
+                tint = if (copiedLogs) NeonEmerald else ElectricCyan,
+                modifier = Modifier.size(15.dp),
+              )
+            }
+          }
           if (showDeleteAccountBtn) {
             IconButton(
-              onClick = onDeleteAccounts,
+              onClick = {
+                if (confirmDeleteAccount) showDeleteConfirm = true else onDeleteAccounts()
+              },
               modifier = Modifier
                 .size(48.dp)
                 .testTag("delete_account_button"),
@@ -1696,7 +1788,7 @@ private fun CyberTerminalStage(
                 modifier = Modifier.size(16.dp),
               )
             }
-          } else {
+          } else if (!showCopyLogBtn || lines.isEmpty()) {
             Spacer(modifier = Modifier.width(8.dp))
           }
         }
@@ -1737,24 +1829,40 @@ private fun CyberTerminalStage(
       ) {
         val viewportWidth = maxWidth - 16.dp
         val safeFontSp = terminalFontSizeSp.coerceIn(8, 16)
+        val (spacingDp, lineHeightBoost) = when (terminalLineSpacing.uppercase()) {
+          "COMPACT" -> 0.dp to 2
+          "RELAXED" -> 4.dp to 7
+          else -> 1.dp to 4
+        }
         LazyColumn(
           state = listState,
           modifier = Modifier
             .fillMaxSize()
-            .horizontalScroll(hScrollState)
+            .then(if (terminalWordWrap) Modifier else Modifier.horizontalScroll(hScrollState))
             .padding(horizontal = 8.dp, vertical = 6.dp),
-          verticalArrangement = Arrangement.spacedBy(1.dp),
+          verticalArrangement = Arrangement.spacedBy(spacingDp),
         ) {
-          items(items = lines, key = { it.id }) { line ->
-            Text(
-              text = line.annotated,
-              fontFamily = JetBrainsMonoFamily,
-              fontSize = safeFontSp.sp,
-              lineHeight = (safeFontSp + 4).sp,
-              softWrap = false,
-              color = MaterialTheme.colorScheme.onSurface,
-              modifier = Modifier.widthIn(min = viewportWidth),
-            )
+          itemsIndexed(items = lines, key = { _, line -> line.id }) { index, line ->
+            Row(verticalAlignment = Alignment.Top) {
+              if (showLineNumbers) {
+                Text(
+                  text = "%03d ".format(index + 1),
+                  fontFamily = JetBrainsMonoFamily,
+                  fontSize = safeFontSp.sp,
+                  lineHeight = (safeFontSp + lineHeightBoost).sp,
+                  color = ElectricCyan.copy(alpha = 0.45f),
+                )
+              }
+              Text(
+                text = line.annotated,
+                fontFamily = JetBrainsMonoFamily,
+                fontSize = safeFontSp.sp,
+                lineHeight = (safeFontSp + lineHeightBoost).sp,
+                softWrap = terminalWordWrap,
+                color = MaterialTheme.colorScheme.onSurface,
+                modifier = if (terminalWordWrap) Modifier.fillMaxWidth() else Modifier.widthIn(min = viewportWidth),
+              )
+            }
           }
         }
 
@@ -1918,6 +2026,8 @@ private fun CyberCommandDock(
 @Composable
 private fun PremiumUpdateDialog(
   updateUrl: String,
+  customTitle: String = "",
+  allowDismiss: Boolean = true,
   neonEdgeBrush: Brush,
   onOpenLink: () -> Unit,
   onDismiss: () -> Unit,
@@ -1926,7 +2036,7 @@ private fun PremiumUpdateDialog(
   var copied by remember(updateUrl) { mutableStateOf(false) }
 
   Dialog(
-    onDismissRequest = onDismiss,
+    onDismissRequest = { if (allowDismiss) onDismiss() },
     properties = DialogProperties(usePlatformDefaultWidth = false),
   ) {
     Surface(
@@ -2000,7 +2110,7 @@ private fun PremiumUpdateDialog(
           Spacer(modifier = Modifier.height(10.dp))
 
           Text(
-            text = stringResource(R.string.update_title),
+            text = customTitle.ifBlank { stringResource(R.string.update_title) },
             style = MaterialTheme.typography.titleLarge,
             color = MaterialTheme.colorScheme.onSurface,
             textAlign = TextAlign.Center,
@@ -2112,19 +2222,21 @@ private fun PremiumUpdateDialog(
             )
           }
 
-          Spacer(modifier = Modifier.height(6.dp))
+          if (allowDismiss) {
+            Spacer(modifier = Modifier.height(6.dp))
 
-          TextButton(
-            onClick = onDismiss,
-            modifier = Modifier
-              .fillMaxWidth()
-              .testTag("dismiss_update_button"),
-          ) {
-            Text(
-              text = stringResource(R.string.update_close),
-              style = MaterialTheme.typography.labelMedium,
-              color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
+            TextButton(
+              onClick = onDismiss,
+              modifier = Modifier
+                .fillMaxWidth()
+                .testTag("dismiss_update_button"),
+            ) {
+              Text(
+                text = stringResource(R.string.update_close),
+                style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+              )
+            }
           }
         }
       }

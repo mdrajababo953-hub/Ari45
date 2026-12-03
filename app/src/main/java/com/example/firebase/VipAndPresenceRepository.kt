@@ -958,6 +958,7 @@ class VipAndPresenceRepository(
             activeKey = boundKey,
             expiresAtServerMs = expiresAtMs,
             remainingSeconds = remainingSec,
+            totalDurationSeconds = durationHours * 3600L,
             isAdmin = isAdmin,
             isGoogleAdmin = isGoogleAdmin,
             adminEmail = adminEmail,
@@ -1001,6 +1002,7 @@ class VipAndPresenceRepository(
     rawKey: String,
     deviceId: String,
     deviceName: String,
+    pauseNewRedemptions: Boolean = false,
   ): Result<VipAccessState> {
     if (!IntegrityGuard.verifyOrExit(appContext)) {
       return Result.failure(SecurityException("Integrity verification failed."))
@@ -1034,7 +1036,7 @@ class VipAndPresenceRepository(
         val active = snap.getBoolean("active") == true
         val deleted = snap.getBoolean("deleted") == true
         if (!active || deleted) {
-          throw VipActivationFailure.KeyDisabled("এই VIP key-টি অ্যাডমিন দ্বারা বন্ধ করা হয়েছে।")
+          throw VipActivationFailure.KeyDisabled("This VIP key has been disabled by Admin.")
         }
         val maxUsers = (snap.getLong("maxUsers") ?: 1L).coerceIn(1L, 10000L)
         val legacyUsed = snap.getBoolean("used") == true
@@ -1049,13 +1051,16 @@ class VipAndPresenceRepository(
             ?: 0L
           val expiresMs = redeemedMs + hrs * 3_600_000L
           if (redeemedMs <= 0L || serverNowMs >= expiresMs) {
-            throw VipActivationFailure.KeyExpired("এই VIP key-টির মেয়াদ শেষ হয়ে গেছে।")
+            throw VipActivationFailure.KeyExpired("This VIP key has expired.")
           }
           hrs
         } else {
+          if (pauseNewRedemptions && !isAdmin) {
+            throw VipActivationFailure.KeyDisabled("New VIP key activations are temporarily paused by Admin.")
+          }
           if (curUsedCount >= maxUsers) {
             throw VipActivationFailure.KeyLimitReached(
-              "এই VIP key-টির সর্বোচ্চ ব্যবহারকারীর সীমা ($maxUsers জন) পূর্ণ হয়ে গেছে।",
+              "This VIP key has reached its maximum limit ($maxUsers devices).",
             )
           }
           val nextCount = curUsedCount + 1L
@@ -1111,7 +1116,7 @@ class VipAndPresenceRepository(
       if (remainingSec <= 0L) {
         clearBoundVipKey(deviceId, cleanName)
         return Result.failure(
-          VipActivationFailure.KeyExpired("এই VIP key-টির মেয়াদ শেষ হয়ে গেছে।"),
+          VipActivationFailure.KeyExpired("This VIP key has expired."),
         )
       }
 
@@ -1121,6 +1126,7 @@ class VipAndPresenceRepository(
           activeKey = updatedProfile.activeVipKey.ifBlank { cleanKey },
           expiresAtServerMs = expiresMs,
           remainingSeconds = remainingSec,
+          totalDurationSeconds = durationHours * 3600L,
           isAdmin = isAdmin,
           isGoogleAdmin = isGoogleAdmin,
           adminEmail = adminEmail,
@@ -1573,19 +1579,20 @@ class VipAndPresenceRepository(
 
   suspend fun createAdminVipKey(
     customKey: String,
-    durationDays: Int = 1,
+    keyPrefix: String = "ARIYAN",
+    durationHours: Int = 24,
     maxUsers: Int = 1,
     note: String = "",
   ): Result<String> {
     val normalized = customKey.trim().replace(' ', '-')
-    val keyId = normalized.ifBlank { generateRandomVipKey() }
+    val keyId = normalized.ifBlank { generateRandomVipKey(keyPrefix) }
     if (!KEY_REGEX.matches(keyId)) {
       return Result.failure(
         IllegalArgumentException("Key must be 4-64 characters using letters, numbers, '-' or '_'."),
       )
     }
-    val safeDays = durationDays.coerceIn(1, 365)
-    val safeHours = (safeDays.toLong() * 24L).coerceIn(1L, 8760L)
+    val safeHours = durationHours.coerceIn(1, 8760)
+    val safeDays = ((safeHours + 23) / 24).coerceIn(1, 365)
     val safeMaxUsers = maxUsers.coerceIn(1, 10000)
     val docPath = "vip_keys/$keyId"
 
@@ -1595,7 +1602,7 @@ class VipAndPresenceRepository(
         "active" to true,
         "deleted" to false,
         "durationDays" to safeDays,
-        "durationHours" to safeHours,
+        "durationHours" to safeHours.toLong(),
         "maxUsers" to safeMaxUsers,
         "usedCount" to 0,
         "note" to note.trim().take(160),
@@ -1643,8 +1650,8 @@ class VipAndPresenceRepository(
     }
   }
 
-  suspend fun extendAdminVipKeyDays(keyId: String, extraDays: Int): Result<Int> {
-    val safeExtra = extraDays.coerceIn(1, 365)
+  suspend fun extendAdminVipKeyHours(keyId: String, extraHours: Int): Result<Long> {
+    val safeExtra = extraHours.coerceIn(1, 8760)
     val docPath = "vip_keys/$keyId"
     return try {
       val keyRef = db.collection("vip_keys").document(keyId)
@@ -1652,12 +1659,10 @@ class VipAndPresenceRepository(
       if (!snap.exists()) {
         return Result.failure(IllegalStateException("Key not found on server."))
       }
-      val curDays = (snap.getLong("durationDays")
-        ?: ((snap.getLong("durationHours") ?: 24L) + 23L) / 24L)
-        .toInt()
-        .coerceIn(1, 365)
-      val nextDays = (curDays + safeExtra).coerceIn(1, 365)
-      val nextHours = (nextDays.toLong() * 24L).coerceIn(1L, 8760L)
+      val curDays = (snap.getLong("durationDays") ?: 1L).coerceIn(1L, 365L)
+      val curHours = (snap.getLong("durationHours") ?: (curDays * 24L)).coerceIn(1L, 8760L)
+      val nextHours = (curHours + safeExtra.toLong()).coerceIn(1L, 8760L)
+      val nextDays = ((nextHours + 23L) / 24L).toInt().coerceIn(1, 365)
 
       val batch = db.batch()
       val payload = mutableMapOf<String, Any>(
@@ -1670,7 +1675,40 @@ class VipAndPresenceRepository(
       batch.update(keyRef, payload)
       batch.commit().await()
       adminKeysRefreshSignal.tryEmit(Unit)
-      Result.success(nextDays)
+      Result.success(nextHours)
+    } catch (e: CancellationException) {
+      throw e
+    } catch (e: Exception) {
+      handleFirestoreError(e, OperationType.UPDATE, docPath)
+      Result.failure(e)
+    }
+  }
+
+  suspend fun increaseAdminKeySlots(keyId: String, extraSlots: Int): Result<Int> {
+    val safeExtra = extraSlots.coerceIn(1, 1000)
+    val docPath = "vip_keys/$keyId"
+    return try {
+      val keyRef = db.collection("vip_keys").document(keyId)
+      val snap = keyRef.get(Source.SERVER).await()
+      if (!snap.exists()) {
+        return Result.failure(IllegalStateException("Key not found on server."))
+      }
+      val curMax = (snap.getLong("maxUsers") ?: 1L).toInt().coerceIn(1, 10000)
+      val curUsed = (snap.getLong("usedCount") ?: 0L).toInt().coerceIn(0, 10000)
+      val nextMax = (curMax + safeExtra).coerceIn(1, 10000)
+
+      val batch = db.batch()
+      val payload = mutableMapOf<String, Any>(
+        "maxUsers" to nextMax,
+        "used" to (curUsed >= nextMax),
+        "active" to true,
+        "updatedAt" to FieldValue.serverTimestamp(),
+      )
+      appendAdminOpIfNeeded(batch, "UPDATE_KEY", payload)
+      batch.update(keyRef, payload)
+      batch.commit().await()
+      adminKeysRefreshSignal.tryEmit(Unit)
+      Result.success(nextMax)
     } catch (e: CancellationException) {
       throw e
     } catch (e: Exception) {
@@ -1712,13 +1750,14 @@ class VipAndPresenceRepository(
 
   suspend fun bulkCreateAdminVipKeys(
     count: Int = 5,
-    durationDays: Int = 1,
+    keyPrefix: String = "ARIYAN",
+    durationHours: Int = 24,
     maxUsers: Int = 1,
     note: String = "",
   ): Result<List<String>> {
     val safeCount = count.coerceIn(1, 20)
-    val safeDays = durationDays.coerceIn(1, 365)
-    val safeHours = (safeDays.toLong() * 24L).coerceIn(1L, 8760L)
+    val safeHours = durationHours.coerceIn(1, 8760)
+    val safeDays = ((safeHours + 23) / 24).coerceIn(1, 365)
     val safeMaxUsers = maxUsers.coerceIn(1, 10000)
     val safeNote = note.trim().take(160)
     return try {
@@ -1741,13 +1780,13 @@ class VipAndPresenceRepository(
       val token = cachedOnlineSession?.listToken.orEmpty()
       val created = mutableListOf<String>()
       repeat(safeCount) {
-        val keyId = generateRandomVipKey()
+        val keyId = generateRandomVipKey(keyPrefix)
         created.add(keyId)
         val payload = mutableMapOf<String, Any>(
           "active" to true,
           "deleted" to false,
           "durationDays" to safeDays,
-          "durationHours" to safeHours,
+          "durationHours" to safeHours.toLong(),
           "maxUsers" to safeMaxUsers,
           "usedCount" to 0,
           "note" to safeNote,
@@ -1958,10 +1997,18 @@ class VipAndPresenceRepository(
         IllegalArgumentException("Support URL must start with https:// or http://."),
       )
     }
+    val cleanChannelUrl = sanitizeHttpUrl(config.channelUrl)
+    if (config.channelUrl.isNotBlank() && cleanChannelUrl.isBlank()) {
+      return Result.failure(
+        IllegalArgumentException("Channel URL must start with https:// or http://."),
+      )
+    }
     val validAccents = setOf("GOLD", "CYAN", "EMERALD", "CRIMSON")
     val safeAccent = config.bannerAccent.uppercase().takeIf { it in validAccents } ?: "GOLD"
     val validLighting = setOf("OFF", "SUBTLE", "STANDARD", "TURBO")
     val safeLighting = config.lightingMode.uppercase().takeIf { it in validLighting } ?: "STANDARD"
+    val validSpacing = setOf("COMPACT", "NORMAL", "RELAXED")
+    val safeSpacing = config.terminalLineSpacing.uppercase().takeIf { it in validSpacing } ?: "NORMAL"
 
     val docPath = "app_config/global"
     return try {
@@ -1971,15 +2018,30 @@ class VipAndPresenceRepository(
         "maintenanceMessage" to config.maintenanceMessage.trim().take(200),
         "vipOnlyLaunch" to config.vipOnlyLaunch,
         "terminalInputLocked" to config.terminalInputLocked,
+        "blockNewRedemptions" to config.blockNewRedemptions,
+        "allowDismissUpdate" to config.allowDismissUpdate,
+        "forceUpdateTitle" to config.forceUpdateTitle.trim().take(80),
         "announcement" to config.announcement.trim().take(300),
         "bannerAccent" to safeAccent,
         "forceUpdateUrl" to cleanUpdateUrl,
         "supportUrl" to cleanSupportUrl,
+        "channelUrl" to cleanChannelUrl,
         "appTitleOverride" to config.appTitleOverride.trim().take(40),
         "appSubtitleOverride" to config.appSubtitleOverride.trim().take(60),
         "terminalFontSizeSp" to config.terminalFontSizeSp.coerceIn(8, 16),
         "maxTerminalLines" to config.maxTerminalLines.coerceIn(100, 2000),
+        "terminalLineSpacing" to safeSpacing,
+        "showLineNumbers" to config.showLineNumbers,
+        "terminalWordWrap" to config.terminalWordWrap,
+        "showCopyLogBtn" to config.showCopyLogBtn,
+        "confirmDeleteAccount" to config.confirmDeleteAccount,
         "lightingMode" to safeLighting,
+        "vipWingsEnabled" to config.vipWingsEnabled,
+        "vipWelcomeNote" to config.vipWelcomeNote.trim().take(160),
+        "macro1Label" to config.macro1Label.trim().ifBlank { "Input 1" }.take(24),
+        "macro1Command" to config.macro1Command.trim().ifBlank { "1" }.take(64),
+        "macro2Label" to config.macro2Label.trim().ifBlank { "Input 2" }.take(24),
+        "macro2Command" to config.macro2Command.trim().ifBlank { "2" }.take(64),
         "showLiveCounter" to config.showLiveCounter,
         "allowFloatingWindow" to config.allowFloatingWindow,
         "showQuickMacros" to config.showQuickMacros,
@@ -2005,12 +2067,17 @@ class VipAndPresenceRepository(
     return updateGlobalAppConfig(GlobalAppConfigRecord())
   }
 
-  private fun generateRandomVipKey(): String {
+  private fun generateRandomVipKey(rawPrefix: String = "ARIYAN"): String {
+    val cleanPrefix = rawPrefix.trim()
+      .uppercase()
+      .filter { it in 'A'..'Z' || it in '0'..'9' }
+      .take(12)
+      .ifBlank { "ARIYAN" }
     val alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
     fun seg(n: Int) = buildString(n) {
       repeat(n) { append(alphabet[abs(random.nextInt()) % alphabet.length]) }
     }
-    return "ARIYAN-${seg(4)}-${seg(4)}"
+    return "$cleanPrefix-${seg(4)}-${seg(4)}"
   }
 
   companion object {

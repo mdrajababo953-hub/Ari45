@@ -89,11 +89,13 @@ internal fun AdminControlCenterScreen(
   onChangeOnlinePassword: (currentPassword: String, newPassword: String, confirmPassword: String) -> Unit,
   onSignOutAdmin: () -> Unit,
   onRefreshKeys: () -> Unit,
-  onCreateKey: (customKey: String, durationDays: Int, maxUsers: Int, note: String) -> Unit,
-  onBulkCreateKeys: (count: Int, durationDays: Int, maxUsers: Int, note: String) -> Unit,
+  onCreateKey: (customKey: String, keyPrefix: String, totalHours: Int, maxUsers: Int, note: String) -> Unit,
+  onBulkCreateKeys: (count: Int, keyPrefix: String, totalHours: Int, maxUsers: Int, note: String) -> Unit,
   onToggleKey: (keyId: String, active: Boolean) -> Unit,
-  onExtendKeyDays: (keyId: String, extraDays: Int) -> Unit,
+  onExtendKeyHours: (keyId: String, extraHours: Int) -> Unit,
+  onIncreaseKeySlots: (keyId: String, extraSlots: Int) -> Unit,
   onDeleteKey: (keyId: String) -> Unit,
+  onShowNotice: (String) -> Unit,
   onPublishVipFreePost: (enabled: Boolean, title: String, content: String, linkUrl: String) -> Unit,
   onRevokeDeviceVip: (deviceId: String, deviceName: String) -> Unit,
   onBlockDevice: (deviceId: String, deviceName: String, reason: String) -> Unit,
@@ -108,6 +110,7 @@ internal fun AdminControlCenterScreen(
 
   var selectedTab by remember { mutableIntStateOf(0) }
   val lockedCount = adminLockouts.count { it.locked }
+  val openKeysCount = adminKeys.count { it.active && !it.isSlotsExhausted }
   val tabs = remember(liveUserCount, adminKeys.size, lockedCount) {
     listOf(
       AdminTabItem("Command Deck", AppIcons.Dashboard),
@@ -402,8 +405,10 @@ internal fun AdminControlCenterScreen(
               onCreateKey = onCreateKey,
               onBulkCreateKeys = onBulkCreateKeys,
               onToggleKey = onToggleKey,
-              onExtendKeyDays = onExtendKeyDays,
+              onExtendKeyHours = onExtendKeyHours,
+              onIncreaseKeySlots = onIncreaseKeySlots,
               onDeleteKey = onDeleteKey,
+              onShowNotice = onShowNotice,
             )
             3 -> AdminFreePostTab(
               currentPost = vipFreePost,
@@ -421,15 +426,21 @@ internal fun AdminControlCenterScreen(
               onBlockDevice = onBlockDevice,
               onUnblockDevice = onUnblockDevice,
               onUnlockAdminLockout = onUnlockAdminLockout,
+              onShowNotice = onShowNotice,
             )
             5 -> AdminSecurityTab(
               vipState = vipState,
+              liveUserCount = liveUserCount,
+              totalKeysCount = adminKeys.size,
+              openKeysCount = openKeysCount,
+              blockedDevicesCount = adminBlockedDevices.size,
               lockedDevicesCount = lockedCount,
               isPasswordChanging = isPasswordChanging,
               passwordChangeError = passwordChangeError,
               passwordChangeSuccess = passwordChangeSuccess,
               onClearPasswordMessages = onClearPasswordMessages,
               onChangeOnlinePassword = onChangeOnlinePassword,
+              onShowNotice = onShowNotice,
               onSignOutAdmin = onSignOutAdmin,
             )
           }
