@@ -151,23 +151,25 @@ internal object RuntimeVault {
     0x27.toByte(), 0x0F.toByte(), 0xFF.toByte(), 0x62.toByte(), 0x22.toByte(), 0xA1.toByte(), 0x8F.toByte(), 0x19.toByte(),
   )
 
-  private val SEALED_ADMIN_PASS_SLOT = byteArrayOf(
-    0xE8.toByte(), 0x92.toByte(), 0x79.toByte(), 0x20.toByte(), 0xA1.toByte(), 0x5B.toByte(), 0x3F.toByte(), 0xA7.toByte(),
-    0x92.toByte(), 0x8A.toByte(), 0xD4.toByte(), 0x20.toByte(), 0xF5.toByte(), 0x28.toByte(), 0x4B.toByte(),
-  )
-
-  private val HASH_SEALED_ADMIN_PASS = byteArrayOf(
-    0x12.toByte(), 0xCA.toByte(), 0xBB.toByte(), 0x6E.toByte(), 0xE4.toByte(), 0xDA.toByte(), 0x46.toByte(), 0x74.toByte(),
-    0x65.toByte(), 0xD8.toByte(), 0x62.toByte(), 0xAA.toByte(), 0xEA.toByte(), 0x09.toByte(), 0xEA.toByte(), 0x98.toByte(),
-    0xA2.toByte(), 0xB6.toByte(), 0x79.toByte(), 0xB6.toByte(), 0x3A.toByte(), 0xB0.toByte(), 0x0D.toByte(), 0x97.toByte(),
-    0x1F.toByte(), 0xAD.toByte(), 0x7A.toByte(), 0x40.toByte(), 0xE1.toByte(), 0xD7.toByte(), 0xD6.toByte(), 0x86.toByte(),
-  )
-
   private val HASH_LUT = byteArrayOf(
     0x0F.toByte(), 0x3D.toByte(), 0x4F.toByte(), 0x97.toByte(), 0x05.toByte(), 0x65.toByte(), 0x83.toByte(), 0x7B.toByte(),
     0xAE.toByte(), 0x2C.toByte(), 0x89.toByte(), 0x53.toByte(), 0x22.toByte(), 0x3B.toByte(), 0x3C.toByte(), 0xEE.toByte(),
     0xEB.toByte(), 0xFA.toByte(), 0xF6.toByte(), 0x79.toByte(), 0x4C.toByte(), 0xF3.toByte(), 0x7E.toByte(), 0x19.toByte(),
     0xFE.toByte(), 0xDD.toByte(), 0x8B.toByte(), 0xD4.toByte(), 0x31.toByte(), 0xAB.toByte(), 0x1D.toByte(), 0x60.toByte(),
+  )
+
+  private val HASH_FIRESTORE_DB = byteArrayOf(
+    0x3A.toByte(), 0x77.toByte(), 0x69.toByte(), 0x89.toByte(), 0x28.toByte(), 0xFC.toByte(), 0x89.toByte(), 0x0C.toByte(),
+    0x65.toByte(), 0xC8.toByte(), 0x9F.toByte(), 0x56.toByte(), 0x43.toByte(), 0xB2.toByte(), 0xF7.toByte(), 0x21.toByte(),
+    0x44.toByte(), 0x36.toByte(), 0xB2.toByte(), 0x9B.toByte(), 0xB9.toByte(), 0x9D.toByte(), 0xA7.toByte(), 0x73.toByte(),
+    0xF2.toByte(), 0x3A.toByte(), 0x5A.toByte(), 0x25.toByte(), 0x65.toByte(), 0xBE.toByte(), 0x92.toByte(), 0x7B.toByte(),
+  )
+
+  private val HASH_ADMIN_EMAIL = byteArrayOf(
+    0xA2.toByte(), 0x0B.toByte(), 0x52.toByte(), 0x95.toByte(), 0x2E.toByte(), 0x1E.toByte(), 0xB6.toByte(), 0x66.toByte(),
+    0xBA.toByte(), 0x72.toByte(), 0x1F.toByte(), 0x96.toByte(), 0xA9.toByte(), 0x04.toByte(), 0xCB.toByte(), 0xD7.toByte(),
+    0x10.toByte(), 0x4B.toByte(), 0xAA.toByte(), 0x33.toByte(), 0x98.toByte(), 0x9A.toByte(), 0x26.toByte(), 0x64.toByte(),
+    0x41.toByte(), 0x28.toByte(), 0x85.toByte(), 0x40.toByte(), 0xD7.toByte(), 0xB3.toByte(), 0x06.toByte(), 0xE1.toByte(),
   )
 
   private fun sha256(bytes: ByteArray): ByteArray {
@@ -180,6 +182,14 @@ internal object RuntimeVault {
 
   internal fun isPackageDigestValid(candidate: String): Boolean {
     return MessageDigest.isEqual(sha256(candidate.toByteArray(Charsets.UTF_8)), HASH_PKG_NAME)
+  }
+
+  internal fun isFirestoreDbDigestValid(candidate: String): Boolean {
+    return MessageDigest.isEqual(sha256(candidate.toByteArray(Charsets.UTF_8)), HASH_FIRESTORE_DB)
+  }
+
+  internal fun isAdminEmailDigestValid(candidate: String): Boolean {
+    return MessageDigest.isEqual(sha256(candidate.toByteArray(Charsets.UTF_8)), HASH_ADMIN_EMAIL)
   }
 
   private fun deriveMasterKey(appName: String, packageName: String): ByteArray {
@@ -262,49 +272,6 @@ internal object RuntimeVault {
       )
     } catch (_: Throwable) {
       null
-    }
-  }
-
-  internal fun verifyAdminPasscodeWithLut(
-    appName: String,
-    packageName: String,
-    lut: ByteArray,
-    candidate: String,
-  ): Boolean {
-    if (
-      candidate.isEmpty() ||
-      lut.size != LUT_SIZE ||
-      !MessageDigest.isEqual(sha256(lut), HASH_LUT) ||
-      !isAppNameDigestValid(appName) ||
-      !isPackageDigestValid(packageName)
-    ) {
-      return false
-    }
-    return try {
-      val masterKey = deriveMasterKey(appName, packageName)
-      val sealedPass = decodeSlotBytes(masterKey, lut, 7, SEALED_ADMIN_PASS_SLOT)
-      if (!MessageDigest.isEqual(sha256(sealedPass), HASH_SEALED_ADMIN_PASS)) {
-        return false
-      }
-      val candidateBytes = candidate.toByteArray(Charsets.UTF_8)
-      val matches = MessageDigest.isEqual(candidateBytes, sealedPass) &&
-        MessageDigest.isEqual(sha256(candidateBytes), HASH_SEALED_ADMIN_PASS)
-      sealedPass.fill(0)
-      candidateBytes.fill(0)
-      matches
-    } catch (_: Throwable) {
-      false
-    }
-  }
-
-  fun verifyAdminPasscode(context: Context, candidate: String): Boolean {
-    return try {
-      val appCtx = context.applicationContext
-      val label = appCtx.applicationInfo.loadLabel(appCtx.packageManager).toString()
-      val lut = appCtx.assets.open(LUT_ASSET_NAME).use { it.readBytes() }
-      verifyAdminPasscodeWithLut(label, appCtx.packageName, lut, candidate)
-    } catch (_: Throwable) {
-      false
     }
   }
 

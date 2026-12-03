@@ -14,23 +14,19 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Check
-import androidx.compose.material.icons.filled.ContentCopy
-import androidx.compose.material.icons.filled.ErrorOutline
-import androidx.compose.material.icons.filled.Key
-import androidx.compose.material.icons.filled.Shield
-import androidx.compose.material.icons.filled.Timer
-import androidx.compose.material.icons.filled.VerifiedUser
-import androidx.compose.material.icons.filled.WorkspacePremium
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -70,6 +66,7 @@ import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import com.example.R
 import com.example.firebase.VipAccessState
+import com.example.firebase.VipFreePostRecord
 import com.example.ui.theme.DeepGoldSurface
 import com.example.ui.theme.ElectricCyan
 import com.example.ui.theme.ImperialGoldBright
@@ -84,16 +81,19 @@ import com.example.ui.theme.SignalCrimson
 internal fun VipAccessDialog(
   vipState: VipAccessState,
   vipErrorMessage: String?,
+  vipFreePost: VipFreePostRecord,
   rgbSweepBrush: Brush,
   rgbAngle: Float,
   onClearError: () -> Unit,
   onActivateKey: (String) -> Unit,
+  onOpenFreePostLink: (String) -> Unit,
   onDismiss: () -> Unit,
 ) {
   val context = LocalContext.current
   var keyInput by remember { mutableStateOf("") }
   var localEmptyError by remember { mutableStateOf<String?>(null) }
   var copiedKey by remember { mutableStateOf(false) }
+  var copiedPostContent by remember { mutableStateOf(false) }
   val emptyMsg = stringResource(R.string.vip_empty_key)
 
   val displayError = localEmptyError ?: vipErrorMessage
@@ -120,13 +120,15 @@ internal fun VipAccessDialog(
       shadowElevation = 24.dp,
       modifier = Modifier
         .fillMaxWidth()
-        .padding(horizontal = 16.dp)
-        .widthIn(max = 430.dp)
+        .padding(horizontal = 16.dp, vertical = 16.dp)
+        .widthIn(max = 440.dp)
+        .heightIn(max = 700.dp)
         .testTag("vip_access_dialog"),
     ) {
       Column(
         modifier = Modifier
           .fillMaxWidth()
+          .verticalScroll(rememberScrollState())
           .background(
             Brush.verticalGradient(
               colors = listOf(
@@ -170,7 +172,7 @@ internal fun VipAccessDialog(
           contentAlignment = Alignment.Center,
         ) {
           Icon(
-            imageVector = Icons.Default.WorkspacePremium,
+            imageVector = AppIcons.WorkspacePremium,
             contentDescription = stringResource(R.string.cd_vip),
             tint = if (vipState.vipActive) ImperialGoldBright else RoyalGold,
             modifier = Modifier.size(32.dp),
@@ -225,6 +227,19 @@ internal fun VipAccessDialog(
           textAlign = TextAlign.Center,
         )
 
+        if (vipFreePost.hasVisiblePost) {
+          Spacer(modifier = Modifier.height(14.dp))
+          VipFreePostBannerCard(
+            post = vipFreePost,
+            copied = copiedPostContent,
+            onCopyContent = {
+              copyText(context, "Free VIP Post", vipFreePost.content)
+              copiedPostContent = true
+            },
+            onGooClick = { onOpenFreePostLink(vipFreePost.linkUrl) },
+          )
+        }
+
         Spacer(modifier = Modifier.height(14.dp))
 
         if (vipState.vipActive) {
@@ -248,7 +263,7 @@ internal fun VipAccessDialog(
                   horizontalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
                   Icon(
-                    imageVector = Icons.Default.Timer,
+                    imageVector = AppIcons.Timer,
                     contentDescription = null,
                     tint = NeonEmerald,
                     modifier = Modifier.size(16.dp),
@@ -280,7 +295,7 @@ internal fun VipAccessDialog(
                   modifier = Modifier.weight(1f),
                 ) {
                   Icon(
-                    imageVector = Icons.Default.Key,
+                    imageVector = AppIcons.Key,
                     contentDescription = null,
                     tint = RoyalGold,
                     modifier = Modifier.size(16.dp),
@@ -299,10 +314,10 @@ internal fun VipAccessDialog(
                     copyText(context, "VIP Key", vipState.activeKey)
                     copiedKey = true
                   },
-                  modifier = Modifier.size(36.dp),
+                  modifier = Modifier.size(40.dp),
                 ) {
                   Icon(
-                    imageVector = if (copiedKey) Icons.Default.Check else Icons.Default.ContentCopy,
+                    imageVector = if (copiedKey) Icons.Default.Check else AppIcons.ContentCopy,
                     contentDescription = stringResource(R.string.cd_copy_link),
                     tint = if (copiedKey) NeonEmerald else RoyalGold,
                     modifier = Modifier.size(16.dp),
@@ -320,7 +335,7 @@ internal fun VipAccessDialog(
                   horizontalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
                   Icon(
-                    imageVector = Icons.Default.Shield,
+                    imageVector = AppIcons.Shield,
                     contentDescription = null,
                     tint = ElectricCyan,
                     modifier = Modifier.size(15.dp),
@@ -359,7 +374,7 @@ internal fun VipAccessDialog(
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
               ) {
                 Icon(
-                  imageVector = Icons.Default.Shield,
+                  imageVector = AppIcons.Shield,
                   contentDescription = null,
                   tint = ElectricCyan,
                   modifier = Modifier.size(15.dp),
@@ -392,7 +407,7 @@ internal fun VipAccessDialog(
             placeholder = { Text(stringResource(R.string.vip_key_hint)) },
             leadingIcon = {
               Icon(
-                imageVector = Icons.Default.Key,
+                imageVector = AppIcons.Key,
                 contentDescription = null,
                 tint = if (displayError != null) SignalCrimson else RoyalGold,
                 modifier = Modifier.size(19.dp),
@@ -438,7 +453,7 @@ internal fun VipAccessDialog(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
               ) {
                 Icon(
-                  imageVector = Icons.Default.ErrorOutline,
+                  imageVector = AppIcons.ErrorOutline,
                   contentDescription = null,
                   tint = SignalCrimson,
                   modifier = Modifier.size(18.dp),
@@ -484,7 +499,7 @@ internal fun VipAccessDialog(
               )
             } else {
               Icon(
-                imageVector = Icons.Default.VerifiedUser,
+                imageVector = AppIcons.VerifiedUser,
                 contentDescription = null,
                 modifier = Modifier.size(18.dp),
               )
@@ -517,12 +532,148 @@ internal fun VipAccessDialog(
   }
 }
 
+@Composable
+internal fun VipFreePostBannerCard(
+  post: VipFreePostRecord,
+  copied: Boolean,
+  onCopyContent: () -> Unit,
+  onGooClick: () -> Unit,
+  modifier: Modifier = Modifier,
+) {
+  Surface(
+    color = MaterialTheme.colorScheme.surfaceContainerLowest,
+    shape = RoundedCornerShape(18.dp),
+    border = BorderStroke(1.3.dp, NeonEmerald.copy(alpha = 0.65f)),
+    modifier = modifier
+      .fillMaxWidth()
+      .testTag("vip_free_post_card"),
+  ) {
+    Column(
+      modifier = Modifier
+        .fillMaxWidth()
+        .background(
+          Brush.verticalGradient(
+            colors = listOf(
+              NeonEmerald.copy(alpha = 0.14f),
+              ElectricCyan.copy(alpha = 0.06f),
+              Color.Transparent,
+            ),
+          ),
+        )
+        .padding(14.dp),
+      verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+      Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically,
+      ) {
+        Surface(
+          color = NeonEmerald.copy(alpha = 0.2f),
+          shape = RoundedCornerShape(999.dp),
+          border = BorderStroke(1.dp, NeonEmerald.copy(alpha = 0.65f)),
+        ) {
+          Row(
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(5.dp),
+          ) {
+            Icon(
+              imageVector = AppIcons.Campaign,
+              contentDescription = null,
+              tint = NeonEmerald,
+              modifier = Modifier.size(14.dp),
+            )
+            Text(
+              text = stringResource(R.string.vip_free_badge),
+              style = MaterialTheme.typography.labelSmall.copy(
+                fontWeight = FontWeight.ExtraBold,
+                letterSpacing = 0.6.sp,
+              ),
+              color = NeonEmerald,
+            )
+          }
+        }
+
+        if (post.content.isNotBlank()) {
+          IconButton(
+            onClick = onCopyContent,
+            modifier = Modifier
+              .size(40.dp)
+              .testTag("vip_free_copy_button"),
+          ) {
+            Icon(
+              imageVector = if (copied) Icons.Default.Check else AppIcons.ContentCopy,
+              contentDescription = stringResource(R.string.cd_copy_link),
+              tint = if (copied) NeonEmerald else RoyalGold,
+              modifier = Modifier.size(16.dp),
+            )
+          }
+        }
+      }
+
+      if (post.title.isNotBlank() && !post.title.equals("vip key free", ignoreCase = true)) {
+        Text(
+          text = post.title,
+          style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold),
+          color = ImperialGoldBright,
+        )
+      }
+
+      if (post.content.isNotBlank()) {
+        Text(
+          text = post.content,
+          fontFamily = JetBrainsMonoFamily,
+          fontSize = 12.5.sp,
+          lineHeight = 18.sp,
+          color = MaterialTheme.colorScheme.onSurface,
+        )
+      }
+
+      if (post.linkUrl.isNotBlank()) {
+        Button(
+          onClick = onGooClick,
+          shape = RoundedCornerShape(999.dp),
+          colors = ButtonDefaults.buttonColors(
+            containerColor = NeonEmerald,
+            contentColor = Color(0xFF041410),
+          ),
+          contentPadding = PaddingValues(vertical = 10.dp, horizontal = 16.dp),
+          modifier = Modifier
+            .fillMaxWidth()
+            .height(48.dp)
+            .testTag("vip_free_goo_button"),
+        ) {
+          Icon(
+            imageVector = AppIcons.OpenInNew,
+            contentDescription = null,
+            modifier = Modifier.size(17.dp),
+          )
+          Spacer(modifier = Modifier.width(6.dp))
+          Text(
+            text = stringResource(R.string.vip_free_goo_button),
+            style = MaterialTheme.typography.titleSmall.copy(
+              fontWeight = FontWeight.ExtraBold,
+              letterSpacing = 0.8.sp,
+            ),
+          )
+        }
+      }
+    }
+  }
+}
+
 internal fun formatVipCountdown(totalSeconds: Long): String {
   val clamped = totalSeconds.coerceAtLeast(0L)
-  val hours = clamped / 3600L
+  val days = clamped / 86_400L
+  val hours = (clamped % 86_400L) / 3600L
   val minutes = (clamped % 3600L) / 60L
   val seconds = clamped % 60L
-  return "%02d:%02d:%02d".format(hours, minutes, seconds)
+  return if (days > 0L) {
+    "%dd %02d:%02d:%02d".format(days, hours, minutes, seconds)
+  } else {
+    "%02d:%02d:%02d".format(hours, minutes, seconds)
+  }
 }
 
 private fun copyText(context: Context, label: String, text: String) {

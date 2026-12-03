@@ -23,7 +23,11 @@ data class DeviceProfileRecord(
 data class VipKeyRecord(
   @DocumentId val id: String = "",
   val active: Boolean = false,
+  val deleted: Boolean = false,
+  val durationDays: Int = 1,
   val durationHours: Long = 24L,
+  val maxUsers: Int = 1,
+  val usedCount: Int = 0,
   val note: String = "",
   val used: Boolean = false,
   val usedByUid: String = "",
@@ -32,6 +36,29 @@ data class VipKeyRecord(
   val usedByEmail: String = "",
   @ServerTimestamp val redeemedAt: Timestamp? = null,
   @ServerTimestamp val createdAt: Timestamp? = null,
+  @ServerTimestamp val updatedAt: Timestamp? = null,
+) {
+  val effectiveDays: Int
+    get() = if (durationDays >= 1) durationDays else ((durationHours + 23L) / 24L).toInt().coerceAtLeast(1)
+
+  val effectiveMaxUsers: Int
+    get() = maxUsers.coerceAtLeast(1)
+
+  val effectiveUsedCount: Int
+    get() = maxOf(usedCount, if (used) 1 else 0).coerceAtMost(effectiveMaxUsers)
+
+  val isSlotsExhausted: Boolean
+    get() = effectiveUsedCount >= effectiveMaxUsers || (used && maxUsers <= 1)
+}
+
+@Keep
+@IgnoreExtraProperties
+data class VipKeyRedemptionRecord(
+  @DocumentId val id: String = "",
+  val deviceId: String = "",
+  val deviceName: String = "",
+  val uid: String = "",
+  @ServerTimestamp val redeemedAt: Timestamp? = null,
   @ServerTimestamp val updatedAt: Timestamp? = null,
 )
 
@@ -42,7 +69,6 @@ data class DevicePresenceRecord(
   val deviceId: String = "",
   val deviceName: String = "",
   val vipActive: Boolean = false,
-  val activeVipKey: String = "",
   val sessionState: String = "IDLE",
   @ServerTimestamp val lastSeen: Timestamp? = null,
   @ServerTimestamp val createdAt: Timestamp? = null,
@@ -66,9 +92,39 @@ data class GlobalAppConfigRecord(
   @DocumentId val id: String = "global",
   val maintenanceMode: Boolean = false,
   val vipOnlyLaunch: Boolean = false,
+  val terminalInputLocked: Boolean = false,
   val announcement: String = "",
+  val forceUpdateUrl: String = "",
   @ServerTimestamp val updatedAt: Timestamp? = null,
 )
+
+@Keep
+@IgnoreExtraProperties
+data class VipFreePostRecord(
+  @DocumentId val id: String = "vip_free",
+  val enabled: Boolean = false,
+  val title: String = "vip key free",
+  val content: String = "",
+  val linkUrl: String = "",
+  @ServerTimestamp val updatedAt: Timestamp? = null,
+) {
+  val hasVisiblePost: Boolean
+    get() = enabled && (content.isNotBlank() || linkUrl.isNotBlank())
+}
+
+data class AdminSessionHandle(
+  val sessionId: String = "",
+  val listToken: String = "",
+  val adminEmail: String = "",
+  val passwordVersion: Int = 1,
+)
+
+sealed class AdminOnlineLoginOutcome {
+  data class Success(val session: AdminSessionHandle) : AdminOnlineLoginOutcome()
+  data class NotAdminEmail(val email: String) : AdminOnlineLoginOutcome()
+  data class WrongPassword(val message: String) : AdminOnlineLoginOutcome()
+  data class NetworkOrConfigError(val message: String) : AdminOnlineLoginOutcome()
+}
 
 data class VipAccessState(
   val vipActive: Boolean = false,
@@ -76,6 +132,7 @@ data class VipAccessState(
   val expiresAtServerMs: Long = 0L,
   val remainingSeconds: Long = 0L,
   val isAdmin: Boolean = false,
+  val isGoogleAdmin: Boolean = false,
   val adminEmail: String = "",
   val deviceShieldId: String = "",
   val deviceName: String = "",

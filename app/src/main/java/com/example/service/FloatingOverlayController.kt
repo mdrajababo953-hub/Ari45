@@ -845,27 +845,32 @@ class FloatingOverlayController(private val context: Context) {
 
   private fun updateStatusAppearance(status: RunnerStatus) {
     val active = status == RunnerStatus.RUNNING || status == RunnerStatus.INSTALLING
+    val isVip = PythonRuntimeManager.isVipLaunchPermitted()
     val ledColor = when (status) {
-      RunnerStatus.IDLE -> Color.parseColor("#22D3EE")
+      RunnerStatus.IDLE -> if (isVip) Color.parseColor("#FFD166") else Color.parseColor("#22D3EE")
       RunnerStatus.INSTALLING -> Color.parseColor("#FBBF24")
       RunnerStatus.RUNNING -> Color.parseColor("#34D399")
       RunnerStatus.STOPPED -> Color.parseColor("#94A3B8")
       RunnerStatus.ERROR -> Color.parseColor("#FB7185")
     }
+    val borderColor = if (isVip && status != RunnerStatus.ERROR) Color.parseColor("#FFD166") else ledColor
+    val glyphColor = if (isVip && status != RunnerStatus.ERROR) Color.parseColor("#FFE599") else ledColor
 
     (bubbleLed?.background as? GradientDrawable)?.setColor(ledColor)
     (panelLed?.background as? GradientDrawable)?.setColor(ledColor)
-    (bubbleView?.background as? GradientDrawable)?.setStroke(dp(2), ledColor)
-    (terminalPanel?.background as? GradientDrawable)?.setStroke(dp(2), ledColor)
-    bubbleGlyph?.setTextColor(ledColor)
+    (bubbleView?.background as? GradientDrawable)?.setStroke(dp(if (isVip) 3 else 2), borderColor)
+    (terminalPanel?.background as? GradientDrawable)?.setStroke(dp(if (isVip) 3 else 2), borderColor)
+    bubbleGlyph?.setTextColor(glyphColor)
 
     val appLabel = context.getString(R.string.app_name)
+    val prefix = if (isVip) "$appLabel · VIP" else appLabel
+    panelTitle?.setTextColor(if (isVip) Color.parseColor("#FFE599") else Color.parseColor("#F1F5F9"))
     panelTitle?.text = when (status) {
-      RunnerStatus.IDLE -> "$appLabel · Ready"
-      RunnerStatus.INSTALLING -> "$appLabel · Installing"
-      RunnerStatus.RUNNING -> "$appLabel · Running"
-      RunnerStatus.STOPPED -> "$appLabel · Stopped"
-      RunnerStatus.ERROR -> "$appLabel · Error"
+      RunnerStatus.IDLE -> "$prefix · Ready"
+      RunnerStatus.INSTALLING -> "$prefix · Installing"
+      RunnerStatus.RUNNING -> "$prefix · Running"
+      RunnerStatus.STOPPED -> "$prefix · Stopped"
+      RunnerStatus.ERROR -> "$prefix · Error"
     }
 
     onOffButton?.apply {

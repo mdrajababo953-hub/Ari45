@@ -95,30 +95,6 @@ class WorkspaceAssetsTest {
         lut = badLut,
       ),
     )
-    assertFalse(
-      RuntimeVault.verifyAdminPasscodeWithLut(
-        appName = "ARIYAN GLORY PRO",
-        packageName = "com.aistudio.pyrunner.kxqzmp",
-        lut = lut,
-        candidate = "WRONG_PASSCODE",
-      ),
-    )
-    assertFalse(
-      RuntimeVault.verifyAdminPasscodeWithLut(
-        appName = "Fake App",
-        packageName = "com.aistudio.pyrunner.kxqzmp",
-        lut = lut,
-        candidate = "ANY",
-      ),
-    )
-    assertFalse(
-      RuntimeVault.verifyAdminPasscodeWithLut(
-        appName = "ARIYAN GLORY PRO",
-        packageName = "com.aistudio.pyrunner.kxqzmp",
-        lut = badLut,
-        candidate = "ANY",
-      ),
-    )
   }
 
   @Test

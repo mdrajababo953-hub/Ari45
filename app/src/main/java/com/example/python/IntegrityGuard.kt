@@ -55,6 +55,15 @@ object IntegrityGuard {
         return false
       }
 
+      val dbId = appCtx.getString(R.string.firestore_database_id)
+      if (!RuntimeVault.isFirestoreDbDigestValid(dbId)) {
+        return false
+      }
+
+      if (!RuntimeVault.isAdminEmailDigestValid(com.example.firebase.VipAndPresenceRepository.ADMIN_EMAIL)) {
+        return false
+      }
+
       val appInfo = appCtx.applicationInfo
       if (appInfo.className != null && appInfo.className != "android.app.Application") {
         return false

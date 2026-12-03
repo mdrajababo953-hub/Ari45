@@ -5,6 +5,8 @@ import android.content.Context
 import android.os.Build
 import android.provider.Settings
 import com.example.R
+import com.example.python.IntegrityGuard
+import com.example.python.RuntimeVault
 import com.google.firebase.Firebase
 import com.google.firebase.Timestamp
 import com.google.firebase.auth.FirebaseAuth
@@ -14,41 +16,122 @@ import com.google.firebase.firestore.FieldValue
 import com.google.firebase.firestore.FirebaseFirestore
 import com.google.firebase.firestore.FirebaseFirestoreException
 import com.google.firebase.firestore.Source
+import com.google.firebase.firestore.WriteBatch
 import com.google.firebase.firestore.snapshots
 import java.security.MessageDigest
 import java.security.SecureRandom
 import kotlin.math.abs
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.catch
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.emitAll
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.onStart
 import kotlinx.coroutines.tasks.await
 
 sealed class VipActivationFailure(message: String) : Exception(message) {
   class InvalidFormat(msg: String) : VipActivationFailure(msg)
   class KeyNotFound(msg: String) : VipActivationFailure(msg)
   class KeyDisabled(msg: String) : VipActivationFailure(msg)
-  class KeyUsedOnOtherDevice(msg: String) : VipActivationFailure(msg)
+  class KeyLimitReached(msg: String) : VipActivationFailure(msg)
   class KeyExpired(msg: String) : VipActivationFailure(msg)
 }
 
 class VipAndPresenceRepository(
+  context: Context,
   private val db: FirebaseFirestore,
   private val auth: FirebaseAuth = Firebase.auth,
 ) {
   constructor(context: Context) : this(
-    FirebaseFirestore.getInstance(
+    context = context.applicationContext,
+    db = FirebaseFirestore.getInstance(
       context.applicationContext.getString(R.string.firestore_database_id),
     ),
   )
 
+  private val appContext: Context = context.applicationContext
   private val random = SecureRandom()
+  private val prefs = appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+  private val adminKeysRefreshSignal = MutableSharedFlow<Unit>(extraBufferCapacity = 4)
 
-  private fun requireAdminUid(): String {
-    return auth.currentUser?.uid
-      ?: throw IllegalStateException("Admin must be signed in with Firebase Gmail first.")
+  @Volatile
+  private var cachedOnlineSession: AdminSessionHandle? = loadPersistedSession()
+
+  private fun loadPersistedSession(): AdminSessionHandle? {
+    val sid = prefs.getString(KEY_SESSION_ID, "").orEmpty()
+    val token = prefs.getString(KEY_LIST_TOKEN, "").orEmpty()
+    val email = prefs.getString(KEY_ADMIN_EMAIL, "").orEmpty()
+    val ver = prefs.getInt(KEY_PASS_VERSION, 1)
+    return if (HEX64_REGEX.matches(sid) && HEX64_REGEX.matches(token) && email.isNotBlank()) {
+      AdminSessionHandle(sessionId = sid, listToken = token, adminEmail = email, passwordVersion = ver)
+    } else {
+      null
+    }
+  }
+
+  private fun persistOnlineSession(handle: AdminSessionHandle?) {
+    cachedOnlineSession = handle
+    if (handle == null) {
+      prefs.edit()
+        .remove(KEY_SESSION_ID)
+        .remove(KEY_LIST_TOKEN)
+        .remove(KEY_ADMIN_EMAIL)
+        .remove(KEY_PASS_VERSION)
+        .apply()
+    } else {
+      prefs.edit()
+        .putString(KEY_SESSION_ID, handle.sessionId)
+        .putString(KEY_LIST_TOKEN, handle.listToken)
+        .putString(KEY_ADMIN_EMAIL, handle.adminEmail)
+        .putInt(KEY_PASS_VERSION, handle.passwordVersion)
+        .apply()
+    }
+  }
+
+  fun currentOnlineSession(): AdminSessionHandle? = cachedOnlineSession
+
+  private fun sha256Hex(input: String): String {
+    val bytes = MessageDigest.getInstance("SHA-256").digest(input.toByteArray(Charsets.UTF_8))
+    return bytes.joinToString("") { "%02x".format(it) }
+  }
+
+  private fun computePassHash(emailLower: String, password: String): String =
+    sha256Hex("ARIYAN_PRO_ADMIN_V1|$emailLower|$password")
+
+  private fun computeAuthBoxId(passHash: String): String =
+    sha256Hex("BOX_V1|$passHash")
+
+  private fun randomHex64(): String {
+    val bytes = ByteArray(32)
+    random.nextBytes(bytes)
+    return bytes.joinToString("") { "%02x".format(it) }
+  }
+
+  private suspend fun appendAdminOpIfNeeded(
+    batch: WriteBatch,
+    action: String,
+    payload: MutableMap<String, Any>,
+  ) {
+    if (checkIsGoogleAdmin()) return
+    val session = cachedOnlineSession
+      ?: throw IllegalStateException("Admin session required.")
+    val opId = randomHex64()
+    batch.set(
+      db.collection("admin_ops").document(opId),
+      mapOf(
+        "opId" to opId,
+        "sessionId" to session.sessionId,
+        "action" to action,
+        "createdAt" to FieldValue.serverTimestamp(),
+      ),
+    )
+    payload["lastOpId"] = opId
   }
 
   @SuppressLint("HardwareIds")
@@ -59,8 +142,7 @@ class VipAndPresenceRepository(
       ""
     }
     val raw = "${androidId}|${context.packageName}|${Build.BOARD}|${Build.BRAND}|${Build.MODEL}|A9X_SHIELD"
-    val digest = MessageDigest.getInstance("SHA-256").digest(raw.toByteArray(Charsets.UTF_8))
-    return digest.joinToString("") { "%02x".format(it) }
+    return sha256Hex(raw)
   }
 
   fun computeReadableDeviceName(): String {
@@ -80,7 +162,7 @@ class VipAndPresenceRepository(
     return (if (osVersion.isNotBlank()) "$base (Android $osVersion)" else base).take(120)
   }
 
-  suspend fun checkIsAdmin(): Boolean {
+  suspend fun checkIsGoogleAdmin(): Boolean {
     val user = auth.currentUser ?: return false
     val resolvedEmail = user.email?.takeIf { it.isNotBlank() }
       ?: user.providerData.firstOrNull { !it.email.isNullOrBlank() }?.email.orEmpty()
@@ -96,10 +178,404 @@ class VipAndPresenceRepository(
     }
   }
 
+  suspend fun verifyOnlineAdminSessionValid(): Boolean {
+    val session = cachedOnlineSession ?: return false
+    return try {
+      val snap = db.collection("admin_sessions").document(session.sessionId).get(Source.SERVER).await()
+      if (!snap.exists()) {
+        persistOnlineSession(null)
+        false
+      } else {
+        true
+      }
+    } catch (e: CancellationException) {
+      throw e
+    } catch (e: FirebaseFirestoreException) {
+      if (e.code == FirebaseFirestoreException.Code.PERMISSION_DENIED) {
+        persistOnlineSession(null)
+      }
+      false
+    } catch (_: Exception) {
+      false
+    }
+  }
+
+  suspend fun checkIsAdmin(): Boolean {
+    if (checkIsGoogleAdmin()) return true
+    return verifyOnlineAdminSessionValid()
+  }
+
   fun currentAdminEmail(): String {
-    val user = auth.currentUser ?: return ""
-    return user.email?.takeIf { it.isNotBlank() }
-      ?: user.providerData.firstOrNull { !it.email.isNullOrBlank() }?.email.orEmpty()
+    val user = auth.currentUser
+    val googleEmail = user?.email?.takeIf { it.isNotBlank() }
+      ?: user?.providerData?.firstOrNull { !it.email.isNullOrBlank() }?.email.orEmpty()
+    if (googleEmail.isNotBlank()) return googleEmail
+    return cachedOnlineSession?.adminEmail.orEmpty()
+  }
+
+  suspend fun signInAdminWithOnlineCredentials(
+    rawEmail: String,
+    rawPassword: String,
+    deviceId: String,
+    deviceName: String,
+  ): AdminOnlineLoginOutcome {
+    if (!IntegrityGuard.verifyOrExit(appContext) || !RuntimeVault.isAdminEmailDigestValid(ADMIN_EMAIL)) {
+      return AdminOnlineLoginOutcome.NetworkOrConfigError("Integrity verification failed.")
+    }
+    val emailLower = rawEmail.trim().lowercase()
+    if (emailLower != ADMIN_EMAIL) {
+      return AdminOnlineLoginOutcome.NotAdminEmail(rawEmail.trim())
+    }
+    if (rawPassword.isEmpty()) {
+      return AdminOnlineLoginOutcome.WrongPassword("পাসওয়ার্ড দিন।")
+    }
+
+    val cleanName = deviceName.trim().ifBlank { "Android Device" }.take(120)
+    val passHash = computePassHash(emailLower, rawPassword)
+    val authBoxId = computeAuthBoxId(passHash)
+
+    return try {
+      val boxSnap = db.collection("admin_auth_boxes").document(authBoxId).get(Source.SERVER).await()
+      if (boxSnap.exists()) {
+        val listToken = boxSnap.getString("listToken").orEmpty()
+        val version = (boxSnap.getLong("passwordVersion") ?: 1L).toInt().coerceAtLeast(1)
+        if (!HEX64_REGEX.matches(listToken)) {
+          return AdminOnlineLoginOutcome.NetworkOrConfigError("Invalid vault configuration on server.")
+        }
+        val sessionId = randomHex64()
+        db.collection("admin_sessions").document(sessionId).set(
+          mapOf(
+            "sessionId" to sessionId,
+            "deviceId" to deviceId,
+            "deviceName" to cleanName,
+            "adminEmail" to emailLower,
+            "passHash" to passHash,
+            "listToken" to listToken,
+            "passwordVersion" to version,
+            "createdAt" to FieldValue.serverTimestamp(),
+            "updatedAt" to FieldValue.serverTimestamp(),
+          ),
+        ).await()
+        val handle = AdminSessionHandle(
+          sessionId = sessionId,
+          listToken = listToken,
+          adminEmail = emailLower,
+          passwordVersion = version,
+        )
+        persistOnlineSession(handle)
+        AdminOnlineLoginOutcome.Success(handle)
+      } else {
+        // First-run atomic bootstrap on Firebase if vault is uninitialized; rejected by Firestore rules if password mismatches or vault exists
+        val newListToken = randomHex64()
+        val sessionId = randomHex64()
+        val batch = db.batch()
+        batch.set(
+          db.collection("admin_vault").document("credentials"),
+          mapOf(
+            "adminEmail" to emailLower,
+            "passwordHash" to passHash,
+            "listToken" to newListToken,
+            "authBoxId" to authBoxId,
+            "passwordVersion" to 1,
+            "updatedAt" to FieldValue.serverTimestamp(),
+          ),
+        )
+        batch.set(
+          db.collection("admin_auth_boxes").document(authBoxId),
+          mapOf(
+            "authBoxId" to authBoxId,
+            "adminEmail" to emailLower,
+            "listToken" to newListToken,
+            "passwordVersion" to 1,
+            "createdAt" to FieldValue.serverTimestamp(),
+          ),
+        )
+        batch.set(
+          db.collection("admin_sessions").document(sessionId),
+          mapOf(
+            "sessionId" to sessionId,
+            "deviceId" to deviceId,
+            "deviceName" to cleanName,
+            "adminEmail" to emailLower,
+            "passHash" to passHash,
+            "listToken" to newListToken,
+            "passwordVersion" to 1,
+            "createdAt" to FieldValue.serverTimestamp(),
+            "updatedAt" to FieldValue.serverTimestamp(),
+          ),
+        )
+        batch.commit().await()
+        val handle = AdminSessionHandle(
+          sessionId = sessionId,
+          listToken = newListToken,
+          adminEmail = emailLower,
+          passwordVersion = 1,
+        )
+        persistOnlineSession(handle)
+        AdminOnlineLoginOutcome.Success(handle)
+      }
+    } catch (e: CancellationException) {
+      throw e
+    } catch (e: FirebaseFirestoreException) {
+      if (e.code == FirebaseFirestoreException.Code.PERMISSION_DENIED) {
+        AdminOnlineLoginOutcome.WrongPassword("ভুল পাসওয়ার্ড! Firebase-এর সঠিক পাসওয়ার্ড দিন।")
+      } else {
+        AdminOnlineLoginOutcome.NetworkOrConfigError(
+          e.localizedMessage ?: "ইন্টারনেট বা Firebase সংযোগ ব্যর্থ হয়েছে।",
+        )
+      }
+    } catch (e: Exception) {
+      AdminOnlineLoginOutcome.NetworkOrConfigError(
+        e.localizedMessage ?: "লগইন যাচাই করা যায়নি।",
+      )
+    }
+  }
+
+  fun observeOnlineAdminSessionValidity(sessionId: String): Flow<Boolean> = flow {
+    if (!HEX64_REGEX.matches(sessionId)) {
+      emit(false)
+      return@flow
+    }
+    emitAll(
+      db.collection("admin_sessions").document(sessionId)
+        .snapshots()
+        .map { snap -> snap.exists() }
+        .catch { error ->
+          val fsErr = generateSequence(error) { it.cause }
+            .filterIsInstance<FirebaseFirestoreException>()
+            .firstOrNull()
+          if (fsErr == null && error is CancellationException) throw error
+          if (fsErr?.code == FirebaseFirestoreException.Code.PERMISSION_DENIED) {
+            persistOnlineSession(null)
+            emit(false)
+          } else {
+            throw error
+          }
+        },
+    )
+  }
+
+  suspend fun signOutOnlineAdminSession() {
+    val cur = cachedOnlineSession
+    persistOnlineSession(null)
+    if (cur != null) {
+      try {
+        db.collection("admin_sessions").document(cur.sessionId).delete().await()
+      } catch (_: Exception) {
+      }
+    }
+  }
+
+  suspend fun changeAdminOnlinePassword(
+    currentPassword: String,
+    newPassword: String,
+    deviceId: String,
+    deviceName: String,
+  ): Result<AdminSessionHandle> {
+    if (!IntegrityGuard.verifyOrExit(appContext) || !RuntimeVault.isAdminEmailDigestValid(ADMIN_EMAIL)) {
+      return Result.failure(SecurityException("Integrity check failed."))
+    }
+    if (newPassword.length < 6) {
+      return Result.failure(IllegalArgumentException("নতুন পাসওয়ার্ড কমপক্ষে ৬ অক্ষরের হতে হবে।"))
+    }
+    val emailLower = ADMIN_EMAIL
+    val oldPassHash = computePassHash(emailLower, currentPassword)
+    val oldAuthBoxId = computeAuthBoxId(oldPassHash)
+    val newPassHash = computePassHash(emailLower, newPassword)
+    val newAuthBoxId = computeAuthBoxId(newPassHash)
+    val newListToken = randomHex64()
+    val cleanName = deviceName.trim().ifBlank { "Android Device" }.take(120)
+    val isGoogle = checkIsGoogleAdmin()
+
+    return try {
+      val oldBoxSnap = db.collection("admin_auth_boxes").document(oldAuthBoxId).get(Source.SERVER).await()
+      if (!oldBoxSnap.exists()) {
+        if (!isGoogle) {
+          return Result.failure(IllegalArgumentException("বর্তমান পাসওয়ার্ড সঠিক নয়!"))
+        }
+        // Google Admin initializing vault cleanly when vault does not exist yet
+        val initSessionId = cachedOnlineSession?.sessionId ?: randomHex64()
+        val initBatch = db.batch()
+        initBatch.set(
+          db.collection("admin_vault").document("credentials"),
+          mapOf(
+            "adminEmail" to emailLower,
+            "passwordHash" to newPassHash,
+            "listToken" to newListToken,
+            "authBoxId" to newAuthBoxId,
+            "passwordVersion" to 1,
+            "updatedAt" to FieldValue.serverTimestamp(),
+          ),
+        )
+        initBatch.set(
+          db.collection("admin_auth_boxes").document(newAuthBoxId),
+          mapOf(
+            "authBoxId" to newAuthBoxId,
+            "adminEmail" to emailLower,
+            "listToken" to newListToken,
+            "passwordVersion" to 1,
+            "createdAt" to FieldValue.serverTimestamp(),
+          ),
+        )
+        initBatch.set(
+          db.collection("admin_sessions").document(initSessionId),
+          mapOf(
+            "sessionId" to initSessionId,
+            "deviceId" to deviceId,
+            "deviceName" to cleanName,
+            "adminEmail" to emailLower,
+            "passHash" to newPassHash,
+            "listToken" to newListToken,
+            "passwordVersion" to 1,
+            "createdAt" to FieldValue.serverTimestamp(),
+            "updatedAt" to FieldValue.serverTimestamp(),
+          ),
+        )
+        initBatch.commit().await()
+        val handle = AdminSessionHandle(initSessionId, newListToken, emailLower, 1)
+        persistOnlineSession(handle)
+        return Result.success(handle)
+      }
+
+      val oldListToken = oldBoxSnap.getString("listToken").orEmpty()
+      val curVersion = (oldBoxSnap.getLong("passwordVersion") ?: 1L).toInt().coerceAtLeast(1)
+      val nextVersion = curVersion + 1
+      val sessionId = cachedOnlineSession?.sessionId ?: randomHex64()
+      val hadSessionDoc = cachedOnlineSession != null
+      val opId = randomHex64()
+
+      // Snapshot old catalog items before rotating listToken so key/blocked list migrates cleanly
+      val oldKeyIds = if (HEX64_REGEX.matches(oldListToken)) {
+        try {
+          db.collection("admin_spaces").document(oldListToken).collection("keys").get(Source.SERVER).await()
+            .documents.map { it.id }
+        } catch (_: Exception) {
+          emptyList()
+        }
+      } else {
+        emptyList()
+      }
+      val oldBlockedIds = if (HEX64_REGEX.matches(oldListToken)) {
+        try {
+          db.collection("admin_spaces").document(oldListToken).collection("blocked").get(Source.SERVER).await()
+            .documents.map { it.id }
+        } catch (_: Exception) {
+          emptyList()
+        }
+      } else {
+        emptyList()
+      }
+
+      val batch = db.batch()
+      if (hadSessionDoc) {
+        batch.set(
+          db.collection("admin_ops").document(opId),
+          mapOf(
+            "opId" to opId,
+            "sessionId" to sessionId,
+            "action" to "CHANGE_PASSWORD",
+            "oldPassHash" to oldPassHash,
+            "newPassHash" to newPassHash,
+            "newListToken" to newListToken,
+            "createdAt" to FieldValue.serverTimestamp(),
+          ),
+        )
+      }
+
+      val vaultPayload = mutableMapOf<String, Any>(
+        "adminEmail" to emailLower,
+        "passwordHash" to newPassHash,
+        "listToken" to newListToken,
+        "authBoxId" to newAuthBoxId,
+        "passwordVersion" to nextVersion,
+        "updatedAt" to FieldValue.serverTimestamp(),
+      )
+      if (hadSessionDoc) vaultPayload["lastOpId"] = opId
+      batch.update(db.collection("admin_vault").document("credentials"), vaultPayload)
+
+      val newBoxPayload = mutableMapOf<String, Any>(
+        "authBoxId" to newAuthBoxId,
+        "adminEmail" to emailLower,
+        "listToken" to newListToken,
+        "passwordVersion" to nextVersion,
+        "createdAt" to FieldValue.serverTimestamp(),
+      )
+      if (hadSessionDoc) newBoxPayload["lastOpId"] = opId
+      batch.set(db.collection("admin_auth_boxes").document(newAuthBoxId), newBoxPayload)
+
+      if (oldAuthBoxId != newAuthBoxId) {
+        batch.delete(db.collection("admin_auth_boxes").document(oldAuthBoxId))
+      }
+
+      if (hadSessionDoc) {
+        batch.update(
+          db.collection("admin_sessions").document(sessionId),
+          mapOf(
+            "passHash" to newPassHash,
+            "listToken" to newListToken,
+            "passwordVersion" to nextVersion,
+            "updatedAt" to FieldValue.serverTimestamp(),
+          ),
+        )
+      } else {
+        batch.set(
+          db.collection("admin_sessions").document(sessionId),
+          mapOf(
+            "sessionId" to sessionId,
+            "deviceId" to deviceId,
+            "deviceName" to cleanName,
+            "adminEmail" to emailLower,
+            "passHash" to newPassHash,
+            "listToken" to newListToken,
+            "passwordVersion" to nextVersion,
+            "createdAt" to FieldValue.serverTimestamp(),
+            "updatedAt" to FieldValue.serverTimestamp(),
+          ),
+        )
+      }
+
+      batch.commit().await()
+
+      // Migrate catalog pointers to rotated listToken
+      if (oldKeyIds.isNotEmpty() || oldBlockedIds.isNotEmpty()) {
+        try {
+          val migBatch = db.batch()
+          oldKeyIds.take(200).forEach { kid ->
+            migBatch.set(
+              db.collection("admin_spaces").document(newListToken).collection("keys").document(kid),
+              mapOf("keyId" to kid, "createdAt" to FieldValue.serverTimestamp()),
+            )
+          }
+          oldBlockedIds.take(200).forEach { bid ->
+            migBatch.set(
+              db.collection("admin_spaces").document(newListToken).collection("blocked").document(bid),
+              mapOf("deviceId" to bid, "createdAt" to FieldValue.serverTimestamp()),
+            )
+          }
+          migBatch.commit().await()
+        } catch (_: Exception) {
+        }
+      }
+
+      val updatedHandle = AdminSessionHandle(
+        sessionId = sessionId,
+        listToken = newListToken,
+        adminEmail = emailLower,
+        passwordVersion = nextVersion,
+      )
+      persistOnlineSession(updatedHandle)
+      Result.success(updatedHandle)
+    } catch (e: CancellationException) {
+      throw e
+    } catch (e: FirebaseFirestoreException) {
+      if (e.code == FirebaseFirestoreException.Code.PERMISSION_DENIED) {
+        Result.failure(IllegalArgumentException("পাসওয়ার্ড পরিবর্তন অনুমোদিত হয়নি — বর্তমান পাসওয়ার্ড যাচাই করুন।"))
+      } else {
+        Result.failure(e)
+      }
+    } catch (e: Exception) {
+      Result.failure(e)
+    }
   }
 
   suspend fun probeServerTimeAndDeviceProfile(
@@ -158,8 +634,9 @@ class VipAndPresenceRepository(
     deviceId: String,
     deviceName: String,
   ): Result<VipAccessState> {
-    val isAdmin = checkIsAdmin()
-    val adminEmail = if (isAdmin) auth.currentUser?.email.orEmpty() else ""
+    val isGoogleAdmin = checkIsGoogleAdmin()
+    val isAdmin = isGoogleAdmin || verifyOnlineAdminSessionValid()
+    val adminEmail = if (isAdmin) currentAdminEmail() else ""
 
     val blockedSnap = try {
       db.collection("blocked_devices").document(deviceId).get(Source.SERVER).await()
@@ -188,6 +665,7 @@ class VipAndPresenceRepository(
           vipActive = false,
           activeKey = "",
           isAdmin = isAdmin,
+          isGoogleAdmin = isGoogleAdmin,
           adminEmail = adminEmail,
           deviceShieldId = deviceId,
           deviceName = deviceName,
@@ -200,13 +678,15 @@ class VipAndPresenceRepository(
 
     val keyPath = "vip_keys/$boundKey"
     return try {
-      val keySnap = db.collection("vip_keys").document(boundKey).get(Source.SERVER).await()
+      val keyRef = db.collection("vip_keys").document(boundKey)
+      val keySnap = keyRef.get(Source.SERVER).await()
       if (!keySnap.exists()) {
         clearBoundVipKey(deviceId, deviceName)
         return Result.success(
           VipAccessState(
             vipActive = false,
             isAdmin = isAdmin,
+            isGoogleAdmin = isGoogleAdmin,
             adminEmail = adminEmail,
             deviceShieldId = deviceId,
             deviceName = deviceName,
@@ -220,13 +700,24 @@ class VipAndPresenceRepository(
         VipKeyRecord::class.java,
         DocumentSnapshot.ServerTimestampBehavior.ESTIMATE,
       )
-      val redeemedMs = keyRecord?.redeemedAt?.toDate()?.time ?: 0L
-      val durationHours = (keyRecord?.durationHours ?: 24L).coerceIn(1L, 8760L)
+      val redemptionSnap = try {
+        keyRef.collection("redemptions").document(deviceId).get(Source.SERVER).await()
+      } catch (_: Exception) {
+        null
+      }
+
+      val hasRedemptionDoc = redemptionSnap != null && redemptionSnap.exists()
+      val redeemedMs = when {
+        hasRedemptionDoc -> redemptionSnap.getTimestamp("redeemedAt")?.toDate()?.time ?: 0L
+        keyRecord?.usedByDeviceId == deviceId -> keyRecord.redeemedAt?.toDate()?.time ?: 0L
+        else -> 0L
+      }
+      val durationHours = computeKeyDurationHours(keyRecord)
       val expiresAtMs = redeemedMs + durationHours * 3_600_000L
       val isStillValid = keyRecord != null &&
         keyRecord.active &&
-        keyRecord.used &&
-        keyRecord.usedByDeviceId == deviceId &&
+        !keyRecord.deleted &&
+        (hasRedemptionDoc || (keyRecord.used && keyRecord.usedByDeviceId == deviceId)) &&
         redeemedMs > 0L &&
         serverNowMs < expiresAtMs
 
@@ -236,6 +727,7 @@ class VipAndPresenceRepository(
           VipAccessState(
             vipActive = false,
             isAdmin = isAdmin,
+            isGoogleAdmin = isGoogleAdmin,
             adminEmail = adminEmail,
             deviceShieldId = deviceId,
             deviceName = deviceName,
@@ -253,6 +745,7 @@ class VipAndPresenceRepository(
             expiresAtServerMs = expiresAtMs,
             remainingSeconds = remainingSec,
             isAdmin = isAdmin,
+            isGoogleAdmin = isGoogleAdmin,
             adminEmail = adminEmail,
             deviceShieldId = deviceId,
             deviceName = deviceName,
@@ -268,6 +761,12 @@ class VipAndPresenceRepository(
       handleFirestoreError(e, OperationType.GET, keyPath)
       Result.failure(e)
     }
+  }
+
+  private fun computeKeyDurationHours(record: VipKeyRecord?): Long {
+    if (record == null) return 24L
+    if (record.durationHours > 0L) return record.durationHours.coerceIn(1L, 8760L)
+    return (record.durationDays.toLong().coerceIn(1L, 365L) * 24L).coerceIn(1L, 8760L)
   }
 
   private suspend fun clearBoundVipKey(deviceId: String, deviceName: String) {
@@ -289,6 +788,9 @@ class VipAndPresenceRepository(
     deviceId: String,
     deviceName: String,
   ): Result<VipAccessState> {
+    if (!IntegrityGuard.verifyOrExit(appContext)) {
+      return Result.failure(SecurityException("Integrity verification failed."))
+    }
     val cleanKey = rawKey.trim()
     if (!KEY_REGEX.matches(cleanKey)) {
       return Result.failure(VipActivationFailure.InvalidFormat("Invalid key format."))
@@ -297,8 +799,9 @@ class VipAndPresenceRepository(
     val signedInUser = auth.currentUser
     val uid = signedInUser?.uid.orEmpty()
     val userEmail = signedInUser?.email.orEmpty().take(200)
-    val isAdmin = checkIsAdmin()
-    val adminEmail = if (isAdmin) userEmail else ""
+    val isGoogleAdmin = checkIsGoogleAdmin()
+    val isAdmin = isGoogleAdmin || (cachedOnlineSession != null)
+    val adminEmail = if (isAdmin) currentAdminEmail() else ""
     val (_, serverNowMs) = probeServerTimeAndDeviceProfile(deviceId, cleanName).getOrElse {
       return Result.failure(it)
     }
@@ -306,24 +809,57 @@ class VipAndPresenceRepository(
 
     return try {
       val keyRef = db.collection("vip_keys").document(cleanKey)
-      val txOutcome = db.runTransaction { tx ->
+      val redemptionRef = keyRef.collection("redemptions").document(deviceId)
+
+      val durationHours = db.runTransaction { tx ->
         val snap = tx.get(keyRef)
+        val existingRedemption = tx.get(redemptionRef)
         if (!snap.exists()) {
           throw VipActivationFailure.KeyNotFound("Wrong Key! Invalid VIP key.")
         }
         val active = snap.getBoolean("active") == true
-        if (!active) {
-          throw VipActivationFailure.KeyDisabled("This VIP key has been disabled.")
+        val deleted = snap.getBoolean("deleted") == true
+        if (!active || deleted) {
+          throw VipActivationFailure.KeyDisabled("এই VIP key-টি অ্যাডমিন দ্বারা বন্ধ করা হয়েছে।")
         }
-        val used = snap.getBoolean("used") == true
-        val usedByDevice = snap.getString("usedByDeviceId").orEmpty()
-        val durationHours = (snap.getLong("durationHours") ?: 24L).coerceIn(1L, 8760L)
+        val maxUsers = (snap.getLong("maxUsers") ?: 1L).coerceIn(1L, 10000L)
+        val legacyUsed = snap.getBoolean("used") == true
+        val curUsedCount = (snap.getLong("usedCount") ?: if (legacyUsed) 1L else 0L).coerceAtLeast(0L)
+        val legacyDevice = snap.getString("usedByDeviceId").orEmpty()
+        val days = (snap.getLong("durationDays") ?: 0L)
+        val hrs = (snap.getLong("durationHours") ?: if (days > 0L) days * 24L else 24L).coerceIn(1L, 8760L)
 
-        if (!used && usedByDevice.isEmpty()) {
+        if (existingRedemption.exists() || (curUsedCount == 1L && maxUsers == 1L && legacyDevice == deviceId)) {
+          val redeemedMs = existingRedemption.getTimestamp("redeemedAt")?.toDate()?.time
+            ?: snap.getTimestamp("redeemedAt")?.toDate()?.time
+            ?: 0L
+          val expiresMs = redeemedMs + hrs * 3_600_000L
+          if (redeemedMs <= 0L || serverNowMs >= expiresMs) {
+            throw VipActivationFailure.KeyExpired("এই VIP key-টির মেয়াদ শেষ হয়ে গেছে।")
+          }
+          hrs
+        } else {
+          if (curUsedCount >= maxUsers) {
+            throw VipActivationFailure.KeyLimitReached(
+              "এই VIP key-টির সর্বোচ্চ ব্যবহারকারীর সীমা ($maxUsers জন) পূর্ণ হয়ে গেছে।",
+            )
+          }
+          val nextCount = curUsedCount + 1L
+          tx.set(
+            redemptionRef,
+            mapOf(
+              "deviceId" to deviceId,
+              "deviceName" to cleanName,
+              "uid" to uid,
+              "redeemedAt" to FieldValue.serverTimestamp(),
+              "updatedAt" to FieldValue.serverTimestamp(),
+            ),
+          )
           tx.update(
             keyRef,
             mapOf(
-              "used" to true,
+              "usedCount" to nextCount,
+              "used" to (nextCount >= maxUsers),
               "usedByUid" to uid,
               "usedByDeviceId" to deviceId,
               "usedByDeviceName" to cleanName,
@@ -332,26 +868,21 @@ class VipAndPresenceRepository(
               "updatedAt" to FieldValue.serverTimestamp(),
             ),
           )
-          Pair(true, durationHours)
-        } else if (usedByDevice != deviceId) {
-          throw VipActivationFailure.KeyUsedOnOtherDevice(
-            "This VIP key is already bound to another device.",
-          )
-        } else {
-          val redeemedAtMs = snap.getTimestamp("redeemedAt")?.toDate()?.time ?: 0L
-          val expiresMs = redeemedAtMs + durationHours * 3_600_000L
-          if (redeemedAtMs <= 0L || serverNowMs >= expiresMs) {
-            throw VipActivationFailure.KeyExpired(
-              "VIP key expired! Each key works once for 24 hours on one device.",
-            )
-          }
-          Pair(false, durationHours)
+          hrs
         }
       }.await()
 
-      val durationHours = txOutcome.second
-      val verifiedSnap = keyRef.get(Source.SERVER).await()
-      val redeemedMs = (verifiedSnap.getTimestamp("redeemedAt") ?: Timestamp.now()).toDate().time
+      val verifiedRedemption = try {
+        redemptionRef.get(Source.SERVER).await()
+      } catch (_: Exception) {
+        null
+      }
+      val verifiedKey = keyRef.get(Source.SERVER).await()
+      val redeemedMs = (
+        verifiedRedemption?.getTimestamp("redeemedAt")
+          ?: verifiedKey.getTimestamp("redeemedAt")
+          ?: Timestamp.now()
+        ).toDate().time
       val expiresMs = redeemedMs + durationHours * 3_600_000L
 
       val (updatedProfile, freshServerNowMs) = probeServerTimeAndDeviceProfile(
@@ -366,7 +897,7 @@ class VipAndPresenceRepository(
       if (remainingSec <= 0L) {
         clearBoundVipKey(deviceId, cleanName)
         return Result.failure(
-          VipActivationFailure.KeyExpired("VIP key expired! Each key works once for 24 hours."),
+          VipActivationFailure.KeyExpired("এই VIP key-টির মেয়াদ শেষ হয়ে গেছে।"),
         )
       }
 
@@ -377,6 +908,7 @@ class VipAndPresenceRepository(
           expiresAtServerMs = expiresMs,
           remainingSeconds = remainingSec,
           isAdmin = isAdmin,
+          isGoogleAdmin = isGoogleAdmin,
           adminEmail = adminEmail,
           deviceShieldId = deviceId,
           deviceName = cleanName,
@@ -400,19 +932,22 @@ class VipAndPresenceRepository(
     }
   }
 
-  fun observeBoundVipKey(keyId: String): Flow<VipKeyRecord?> = flow {
+  fun observeBoundVipKey(keyId: String, deviceId: String): Flow<Pair<VipKeyRecord?, VipKeyRedemptionRecord?>> = flow {
     if (!KEY_REGEX.matches(keyId)) {
-      emit(null)
+      emit(null to null)
       return@flow
     }
-    val path = "vip_keys/$keyId"
+    val keyRef = db.collection("vip_keys").document(keyId)
+    val keyFlow = keyRef.snapshots().map { snap ->
+      if (!snap.exists()) null
+      else snap.toObject(VipKeyRecord::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+    }
+    val redemptionFlow = keyRef.collection("redemptions").document(deviceId).snapshots().map { snap ->
+      if (!snap.exists()) null
+      else snap.toObject(VipKeyRedemptionRecord::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+    }
     emitAll(
-      db.collection("vip_keys").document(keyId)
-        .snapshots()
-        .map { snap ->
-          if (!snap.exists()) null
-          else snap.toObject(VipKeyRecord::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
-        }
+      combine(keyFlow, redemptionFlow) { keyRec, redRec -> keyRec to redRec }
         .catch { error ->
           val fsErr = generateSequence(error) { it.cause }
             .filterIsInstance<FirebaseFirestoreException>()
@@ -420,7 +955,7 @@ class VipAndPresenceRepository(
           if (fsErr == null && error is CancellationException) throw error
           val exc = fsErr ?: (error as? Exception)
           if (exc != null) {
-            handleFirestoreError(exc, OperationType.GET, path)
+            handleFirestoreError(exc, OperationType.GET, "vip_keys/$keyId")
           }
           throw error
         },
@@ -473,11 +1008,68 @@ class VipAndPresenceRepository(
     )
   }
 
+  fun observeVipFreePost(): Flow<VipFreePostRecord> = flow {
+    val path = "app_posts/vip_free"
+    emitAll(
+      db.collection("app_posts").document("vip_free")
+        .snapshots()
+        .map { snap ->
+          if (!snap.exists()) VipFreePostRecord()
+          else snap.toObject(
+            VipFreePostRecord::class.java,
+            DocumentSnapshot.ServerTimestampBehavior.ESTIMATE,
+          ) ?: VipFreePostRecord()
+        }
+        .catch { error ->
+          val fsErr = generateSequence(error) { it.cause }
+            .filterIsInstance<FirebaseFirestoreException>()
+            .firstOrNull()
+          if (fsErr == null && error is CancellationException) throw error
+          val exc = fsErr ?: (error as? Exception)
+          if (exc != null) {
+            handleFirestoreError(exc, OperationType.GET, path)
+          }
+          throw error
+        },
+    )
+  }
+
+  suspend fun publishVipFreePost(
+    enabled: Boolean,
+    title: String,
+    content: String,
+    linkUrl: String,
+  ): Result<Unit> {
+    val cleanUrl = sanitizeHttpUrl(linkUrl)
+    if (linkUrl.isNotBlank() && cleanUrl.isBlank()) {
+      return Result.failure(IllegalArgumentException("লিংকটি অবশ্যই https:// অথবা http:// দিয়ে শুরু হতে হবে।"))
+    }
+    val docPath = "app_posts/vip_free"
+    return try {
+      val batch = db.batch()
+      val payload = mutableMapOf<String, Any>(
+        "enabled" to enabled,
+        "title" to title.trim().ifBlank { "vip key free" }.take(100),
+        "content" to content.trim().take(1000),
+        "linkUrl" to cleanUrl,
+        "updatedAt" to FieldValue.serverTimestamp(),
+      )
+      appendAdminOpIfNeeded(batch, "PUBLISH_POST", payload)
+      batch.set(db.collection("app_posts").document("vip_free"), payload)
+      batch.commit().await()
+      Result.success(Unit)
+    } catch (e: CancellationException) {
+      throw e
+    } catch (e: Exception) {
+      handleFirestoreError(e, OperationType.WRITE, docPath)
+      Result.failure(e)
+    }
+  }
+
   suspend fun upsertDevicePresenceHeartbeat(
     deviceId: String,
     deviceName: String,
     vipActive: Boolean,
-    activeVipKey: String,
     sessionState: String,
     incrementGlobalCount: Boolean,
   ): Result<Boolean> {
@@ -501,7 +1093,6 @@ class VipAndPresenceRepository(
             "deviceId" to deviceId,
             "deviceName" to cleanName,
             "vipActive" to vipActive,
-            "activeVipKey" to activeVipKey.take(128),
             "sessionState" to safeState,
             "lastSeen" to FieldValue.serverTimestamp(),
             "createdAt" to FieldValue.serverTimestamp(),
@@ -540,7 +1131,6 @@ class VipAndPresenceRepository(
           mapOf(
             "deviceName" to cleanName,
             "vipActive" to vipActive,
-            "activeVipKey" to activeVipKey.take(128),
             "sessionState" to safeState,
             "lastSeen" to FieldValue.serverTimestamp(),
           ),
@@ -597,11 +1187,14 @@ class VipAndPresenceRepository(
   }
 
   fun observeAdminOnlineDevices(): Flow<List<DevicePresenceRecord>> = flow {
-    requireAdminUid()
     val path = "device_presence"
-    emitAll(
+    val query = if (checkIsGoogleAdmin()) {
       db.collection(path)
-        .snapshots()
+    } else {
+      db.collection(path).limit(100)
+    }
+    emitAll(
+      query.snapshots()
         .map { snap ->
           snap.toObjects(
             DevicePresenceRecord::class.java,
@@ -614,7 +1207,7 @@ class VipAndPresenceRepository(
             .firstOrNull()
           if (fsErr == null && error is CancellationException) throw error
           val exc = fsErr ?: (error as? Exception)
-          if (exc != null && auth.currentUser != null) {
+          if (exc != null) {
             handleFirestoreError(exc, OperationType.LIST, path)
           }
           throw error
@@ -623,41 +1216,140 @@ class VipAndPresenceRepository(
   }
 
   fun observeAdminBlockedDevices(): Flow<List<BlockedDeviceRecord>> = flow {
-    requireAdminUid()
-    val path = "blocked_devices"
-    emitAll(
-      db.collection(path)
-        .snapshots()
-        .map { snap ->
-          snap.toObjects(
-            BlockedDeviceRecord::class.java,
-            DocumentSnapshot.ServerTimestampBehavior.ESTIMATE,
-          ).sortedByDescending { it.updatedAt ?: it.blockedAt ?: Timestamp(0, 0) }
-        }
-        .catch { error ->
+    if (checkIsGoogleAdmin()) {
+      emitAll(
+        db.collection("blocked_devices")
+          .snapshots()
+          .map { snap ->
+            snap.toObjects(
+              BlockedDeviceRecord::class.java,
+              DocumentSnapshot.ServerTimestampBehavior.ESTIMATE,
+            ).filter { it.blocked }
+              .sortedByDescending { it.updatedAt ?: it.blockedAt ?: Timestamp(0, 0) }
+          }
+          .catch { error ->
+            val fsErr = generateSequence(error) { it.cause }
+              .filterIsInstance<FirebaseFirestoreException>()
+              .firstOrNull()
+            if (fsErr == null && error is CancellationException) throw error
+            throw error
+          },
+      )
+    } else {
+      val listToken = cachedOnlineSession?.listToken.orEmpty()
+      if (!HEX64_REGEX.matches(listToken)) {
+        emit(emptyList())
+        return@flow
+      }
+      val catFlow = db.collection("admin_spaces").document(listToken).collection("blocked").snapshots()
+      val refreshFlow = adminKeysRefreshSignal.onStart { emit(Unit) }
+      emitAll(
+        combine(catFlow, refreshFlow) { snap, _ ->
+          snap.documents.map { it.id }
+        }.map { ids ->
+          coroutineScope {
+            ids.map { id ->
+              async {
+                try {
+                  db.collection("blocked_devices").document(id).get(Source.SERVER).await()
+                    .takeIf { it.exists() }
+                    ?.toObject(
+                      BlockedDeviceRecord::class.java,
+                      DocumentSnapshot.ServerTimestampBehavior.ESTIMATE,
+                    )
+                } catch (_: Exception) {
+                  null
+                }
+              }
+            }.awaitAll().filterNotNull().filter { it.blocked }
+              .sortedByDescending { it.updatedAt ?: it.blockedAt ?: Timestamp(0, 0) }
+          }
+        }.catch { error ->
           val fsErr = generateSequence(error) { it.cause }
             .filterIsInstance<FirebaseFirestoreException>()
             .firstOrNull()
           if (fsErr == null && error is CancellationException) throw error
-          val exc = fsErr ?: (error as? Exception)
-          if (exc != null && auth.currentUser != null) {
-            handleFirestoreError(exc, OperationType.LIST, path)
-          }
           throw error
         },
-    )
+      )
+    }
+  }
+
+  fun triggerAdminCatalogRefresh() {
+    adminKeysRefreshSignal.tryEmit(Unit)
+  }
+
+  fun observeAdminVipKeys(): Flow<List<VipKeyRecord>> = flow {
+    if (checkIsGoogleAdmin()) {
+      emitAll(
+        db.collection("vip_keys")
+          .snapshots()
+          .map { snap ->
+            snap.toObjects(
+              VipKeyRecord::class.java,
+              DocumentSnapshot.ServerTimestampBehavior.ESTIMATE,
+            ).filter { !it.deleted }
+              .sortedByDescending { it.createdAt ?: it.redeemedAt ?: Timestamp(0, 0) }
+          }
+          .catch { error ->
+            val fsErr = generateSequence(error) { it.cause }
+              .filterIsInstance<FirebaseFirestoreException>()
+              .firstOrNull()
+            if (fsErr == null && error is CancellationException) throw error
+            throw error
+          },
+      )
+    } else {
+      val listToken = cachedOnlineSession?.listToken.orEmpty()
+      if (!HEX64_REGEX.matches(listToken)) {
+        emit(emptyList())
+        return@flow
+      }
+      val catFlow = db.collection("admin_spaces").document(listToken).collection("keys").snapshots()
+      val refreshFlow = adminKeysRefreshSignal.onStart { emit(Unit) }
+      emitAll(
+        combine(catFlow, refreshFlow) { snap, _ ->
+          snap.documents.map { it.id }
+        }.map { ids ->
+          coroutineScope {
+            ids.map { keyId ->
+              async {
+                try {
+                  db.collection("vip_keys").document(keyId).get(Source.SERVER).await()
+                    .takeIf { it.exists() }
+                    ?.toObject(
+                      VipKeyRecord::class.java,
+                      DocumentSnapshot.ServerTimestampBehavior.ESTIMATE,
+                    )
+                } catch (_: Exception) {
+                  null
+                }
+              }
+            }.awaitAll().filterNotNull().filter { !it.deleted }
+              .sortedByDescending { it.createdAt ?: it.redeemedAt ?: Timestamp(0, 0) }
+          }
+        }.catch { error ->
+          val fsErr = generateSequence(error) { it.cause }
+            .filterIsInstance<FirebaseFirestoreException>()
+            .firstOrNull()
+          if (fsErr == null && error is CancellationException) throw error
+          throw error
+        },
+      )
+    }
   }
 
   suspend fun reconcileAdminLiveCount(activeCount: Int) {
-    requireAdminUid()
     val statsRef = db.collection("app_stats").document("live")
     try {
-      statsRef.set(
-        mapOf(
-          "onlineCount" to activeCount.toLong().coerceAtLeast(0L),
-          "updatedAt" to FieldValue.serverTimestamp(),
-        ),
-      ).await()
+      val batch = db.batch()
+      val payload = mutableMapOf<String, Any>(
+        "onlineCount" to activeCount.toLong().coerceAtLeast(0L),
+        "updatedAt" to FieldValue.serverTimestamp(),
+      )
+      appendAdminOpIfNeeded(batch, "RECONCILE_COUNT", payload)
+      batch.set(statsRef, payload)
+      batch.commit().await()
     } catch (e: CancellationException) {
       throw e
     } catch (e: Exception) {
@@ -665,53 +1357,48 @@ class VipAndPresenceRepository(
     }
   }
 
-  fun observeAdminVipKeys(): Flow<List<VipKeyRecord>> = flow {
-    requireAdminUid()
-    val path = "vip_keys"
-    emitAll(
-      db.collection(path)
-        .snapshots()
-        .map { snap ->
-          snap.toObjects(
-            VipKeyRecord::class.java,
-            DocumentSnapshot.ServerTimestampBehavior.ESTIMATE,
-          ).sortedByDescending { it.createdAt ?: it.redeemedAt ?: Timestamp(0, 0) }
-        }
-        .catch { error ->
-          val fsErr = generateSequence(error) { it.cause }
-            .filterIsInstance<FirebaseFirestoreException>()
-            .firstOrNull()
-          if (fsErr == null && error is CancellationException) throw error
-          val exc = fsErr ?: (error as? Exception)
-          if (exc != null && auth.currentUser != null) {
-            handleFirestoreError(exc, OperationType.LIST, path)
-          }
-          throw error
-        },
-    )
-  }
-
   suspend fun createAdminVipKey(
     customKey: String,
-    durationHours: Long = 24L,
+    durationDays: Int = 1,
+    maxUsers: Int = 1,
     note: String = "",
   ): Result<String> {
-    val keyId = customKey.trim().ifBlank { generateRandomVipKey() }
+    val normalized = customKey.trim().replace(' ', '-')
+    val keyId = normalized.ifBlank { generateRandomVipKey() }
     if (!KEY_REGEX.matches(keyId)) {
-      return Result.failure(IllegalArgumentException("Key must be 4-64 chars (letters, digits, _ or -)."))
+      return Result.failure(
+        IllegalArgumentException("Key অবশ্যই ৪-৬৪ অক্ষরের (ইংরেজি অক্ষর, সংখ্যা, - বা _) হতে হবে।"),
+      )
     }
+    val safeDays = durationDays.coerceIn(1, 365)
+    val safeHours = (safeDays.toLong() * 24L).coerceIn(1L, 8760L)
+    val safeMaxUsers = maxUsers.coerceIn(1, 10000)
     val docPath = "vip_keys/$keyId"
+
     return try {
-      requireAdminUid()
-      val payload = mapOf(
+      val batch = db.batch()
+      val payload = mutableMapOf<String, Any>(
         "active" to true,
-        "durationHours" to durationHours.coerceIn(1L, 8760L),
+        "deleted" to false,
+        "durationDays" to safeDays,
+        "durationHours" to safeHours,
+        "maxUsers" to safeMaxUsers,
+        "usedCount" to 0,
         "note" to note.trim().take(160),
         "used" to false,
         "createdAt" to FieldValue.serverTimestamp(),
         "updatedAt" to FieldValue.serverTimestamp(),
       )
-      db.collection("vip_keys").document(keyId).set(payload).await()
+      appendAdminOpIfNeeded(batch, "CREATE_KEY", payload)
+      batch.set(db.collection("vip_keys").document(keyId), payload)
+      cachedOnlineSession?.listToken?.takeIf { HEX64_REGEX.matches(it) }?.let { token ->
+        batch.set(
+          db.collection("admin_spaces").document(token).collection("keys").document(keyId),
+          mapOf("keyId" to keyId, "createdAt" to FieldValue.serverTimestamp()),
+        )
+      }
+      batch.commit().await()
+      adminKeysRefreshSignal.tryEmit(Unit)
       Result.success(keyId)
     } catch (e: CancellationException) {
       throw e
@@ -724,14 +1411,52 @@ class VipAndPresenceRepository(
   suspend fun setAdminKeyActive(keyId: String, active: Boolean): Result<Unit> {
     val docPath = "vip_keys/$keyId"
     return try {
-      requireAdminUid()
-      db.collection("vip_keys").document(keyId).update(
-        mapOf(
-          "active" to active,
-          "updatedAt" to FieldValue.serverTimestamp(),
-        ),
-      ).await()
+      val batch = db.batch()
+      val payload = mutableMapOf<String, Any>(
+        "active" to active,
+        "updatedAt" to FieldValue.serverTimestamp(),
+      )
+      appendAdminOpIfNeeded(batch, "UPDATE_KEY", payload)
+      batch.update(db.collection("vip_keys").document(keyId), payload)
+      batch.commit().await()
+      adminKeysRefreshSignal.tryEmit(Unit)
       Result.success(Unit)
+    } catch (e: CancellationException) {
+      throw e
+    } catch (e: Exception) {
+      handleFirestoreError(e, OperationType.UPDATE, docPath)
+      Result.failure(e)
+    }
+  }
+
+  suspend fun extendAdminVipKeyDays(keyId: String, extraDays: Int): Result<Int> {
+    val safeExtra = extraDays.coerceIn(1, 365)
+    val docPath = "vip_keys/$keyId"
+    return try {
+      val keyRef = db.collection("vip_keys").document(keyId)
+      val snap = keyRef.get(Source.SERVER).await()
+      if (!snap.exists()) {
+        return Result.failure(IllegalStateException("Key not found on server."))
+      }
+      val curDays = (snap.getLong("durationDays")
+        ?: ((snap.getLong("durationHours") ?: 24L) + 23L) / 24L)
+        .toInt()
+        .coerceIn(1, 365)
+      val nextDays = (curDays + safeExtra).coerceIn(1, 365)
+      val nextHours = (nextDays.toLong() * 24L).coerceIn(1L, 8760L)
+
+      val batch = db.batch()
+      val payload = mutableMapOf<String, Any>(
+        "durationDays" to nextDays,
+        "durationHours" to nextHours,
+        "active" to true,
+        "updatedAt" to FieldValue.serverTimestamp(),
+      )
+      appendAdminOpIfNeeded(batch, "UPDATE_KEY", payload)
+      batch.update(keyRef, payload)
+      batch.commit().await()
+      adminKeysRefreshSignal.tryEmit(Unit)
+      Result.success(nextDays)
     } catch (e: CancellationException) {
       throw e
     } catch (e: Exception) {
@@ -743,8 +1468,25 @@ class VipAndPresenceRepository(
   suspend fun deleteAdminKey(keyId: String): Result<Unit> {
     val docPath = "vip_keys/$keyId"
     return try {
-      requireAdminUid()
-      db.collection("vip_keys").document(keyId).delete().await()
+      val isGoogle = checkIsGoogleAdmin()
+      val token = cachedOnlineSession?.listToken.orEmpty()
+      val batch = db.batch()
+      if (isGoogle) {
+        batch.delete(db.collection("vip_keys").document(keyId))
+      } else {
+        val payload = mutableMapOf<String, Any>(
+          "active" to false,
+          "deleted" to true,
+          "updatedAt" to FieldValue.serverTimestamp(),
+        )
+        appendAdminOpIfNeeded(batch, "DELETE_KEY", payload)
+        batch.update(db.collection("vip_keys").document(keyId), payload)
+      }
+      if (HEX64_REGEX.matches(token)) {
+        batch.delete(db.collection("admin_spaces").document(token).collection("keys").document(keyId))
+      }
+      batch.commit().await()
+      adminKeysRefreshSignal.tryEmit(Unit)
       Result.success(Unit)
     } catch (e: CancellationException) {
       throw e
@@ -756,33 +1498,62 @@ class VipAndPresenceRepository(
 
   suspend fun bulkCreateAdminVipKeys(
     count: Int = 5,
-    durationHours: Long = 24L,
+    durationDays: Int = 1,
+    maxUsers: Int = 1,
     note: String = "",
   ): Result<List<String>> {
     val safeCount = count.coerceIn(1, 20)
-    val safeHours = durationHours.coerceIn(1L, 8760L)
+    val safeDays = durationDays.coerceIn(1, 365)
+    val safeHours = (safeDays.toLong() * 24L).coerceIn(1L, 8760L)
+    val safeMaxUsers = maxUsers.coerceIn(1, 10000)
     val safeNote = note.trim().take(160)
     return try {
-      requireAdminUid()
+      val isGoogle = checkIsGoogleAdmin()
       val batch = db.batch()
+      var sharedOpId: String? = null
+      if (!isGoogle) {
+        val session = cachedOnlineSession ?: throw IllegalStateException("Admin session required.")
+        sharedOpId = randomHex64()
+        batch.set(
+          db.collection("admin_ops").document(sharedOpId),
+          mapOf(
+            "opId" to sharedOpId,
+            "sessionId" to session.sessionId,
+            "action" to "CREATE_KEY",
+            "createdAt" to FieldValue.serverTimestamp(),
+          ),
+        )
+      }
+      val token = cachedOnlineSession?.listToken.orEmpty()
       val created = mutableListOf<String>()
       repeat(safeCount) {
         val keyId = generateRandomVipKey()
         created.add(keyId)
-        val ref = db.collection("vip_keys").document(keyId)
-        batch.set(
-          ref,
-          mapOf(
-            "active" to true,
-            "durationHours" to safeHours,
-            "note" to safeNote,
-            "used" to false,
-            "createdAt" to FieldValue.serverTimestamp(),
-            "updatedAt" to FieldValue.serverTimestamp(),
-          ),
+        val payload = mutableMapOf<String, Any>(
+          "active" to true,
+          "deleted" to false,
+          "durationDays" to safeDays,
+          "durationHours" to safeHours,
+          "maxUsers" to safeMaxUsers,
+          "usedCount" to 0,
+          "note" to safeNote,
+          "used" to false,
+          "createdAt" to FieldValue.serverTimestamp(),
+          "updatedAt" to FieldValue.serverTimestamp(),
         )
+        if (sharedOpId != null) {
+          payload["lastOpId"] = sharedOpId
+        }
+        batch.set(db.collection("vip_keys").document(keyId), payload)
+        if (HEX64_REGEX.matches(token)) {
+          batch.set(
+            db.collection("admin_spaces").document(token).collection("keys").document(keyId),
+            mapOf("keyId" to keyId, "createdAt" to FieldValue.serverTimestamp()),
+          )
+        }
       }
       batch.commit().await()
+      adminKeysRefreshSignal.tryEmit(Unit)
       Result.success(created)
     } catch (e: CancellationException) {
       throw e
@@ -795,37 +1566,59 @@ class VipAndPresenceRepository(
   suspend fun adminRevokeDeviceVip(targetDeviceId: String): Result<String> {
     val profilePath = "device_profiles/$targetDeviceId"
     return try {
-      requireAdminUid()
       val profileRef = db.collection("device_profiles").document(targetDeviceId)
       val profileSnap = profileRef.get(Source.SERVER).await()
       val activeKey = profileSnap.getString("activeVipKey").orEmpty().trim()
-      if (activeKey.isNotEmpty() && KEY_REGEX.matches(activeKey)) {
-        db.collection("vip_keys").document(activeKey).update(
+      val presenceRef = db.collection("device_presence").document(targetDeviceId)
+      val presenceExists = presenceRef.get(Source.SERVER).await().exists()
+
+      val batch = db.batch()
+      var sharedOpId: String? = null
+      if (!checkIsGoogleAdmin()) {
+        val session = cachedOnlineSession ?: throw IllegalStateException("Admin session required.")
+        sharedOpId = randomHex64()
+        batch.set(
+          db.collection("admin_ops").document(sharedOpId),
           mapOf(
+            "opId" to sharedOpId,
+            "sessionId" to session.sessionId,
+            "action" to "REVOKE_VIP",
+            "createdAt" to FieldValue.serverTimestamp(),
+          ),
+        )
+      }
+
+      if (activeKey.isNotEmpty() && KEY_REGEX.matches(activeKey)) {
+        val keySnap = db.collection("vip_keys").document(activeKey).get(Source.SERVER).await()
+        val maxUsers = (keySnap.getLong("maxUsers") ?: 1L).toInt()
+        if (keySnap.exists() && maxUsers <= 1) {
+          val kUpdate = mutableMapOf<String, Any>(
             "active" to false,
             "updatedAt" to FieldValue.serverTimestamp(),
-          ),
-        ).await()
+          )
+          if (sharedOpId != null) kUpdate["lastOpId"] = sharedOpId
+          batch.update(db.collection("vip_keys").document(activeKey), kUpdate)
+        }
       }
       if (profileSnap.exists()) {
-        profileRef.update(
-          mapOf(
-            "activeVipKey" to "",
-            "serverClockAt" to FieldValue.serverTimestamp(),
-            "updatedAt" to FieldValue.serverTimestamp(),
-          ),
-        ).await()
+        val pUpdate = mutableMapOf<String, Any>(
+          "activeVipKey" to "",
+          "serverClockAt" to FieldValue.serverTimestamp(),
+          "updatedAt" to FieldValue.serverTimestamp(),
+        )
+        if (sharedOpId != null) pUpdate["lastOpId"] = sharedOpId
+        batch.update(profileRef, pUpdate)
       }
-      val presenceRef = db.collection("device_presence").document(targetDeviceId)
-      if (presenceRef.get(Source.SERVER).await().exists()) {
-        presenceRef.update(
-          mapOf(
-            "vipActive" to false,
-            "activeVipKey" to "",
-            "lastSeen" to FieldValue.serverTimestamp(),
-          ),
-        ).await()
+      if (presenceExists) {
+        val prUpdate = mutableMapOf<String, Any>(
+          "vipActive" to false,
+          "lastSeen" to FieldValue.serverTimestamp(),
+        )
+        if (sharedOpId != null) prUpdate["lastOpId"] = sharedOpId
+        batch.update(presenceRef, prUpdate)
       }
+      batch.commit().await()
+      adminKeysRefreshSignal.tryEmit(Unit)
       Result.success(activeKey)
     } catch (e: CancellationException) {
       throw e
@@ -842,18 +1635,35 @@ class VipAndPresenceRepository(
   ): Result<Unit> {
     val blockPath = "blocked_devices/$targetDeviceId"
     return try {
-      requireAdminUid()
       val cleanName = targetDeviceName.trim().ifBlank { "Android Device" }.take(120)
-      db.collection("blocked_devices").document(targetDeviceId).set(
-        mapOf(
-          "deviceId" to targetDeviceId,
-          "deviceName" to cleanName,
-          "reason" to reason.trim().ifBlank { "Blocked by Admin" }.take(200),
-          "blocked" to true,
-          "blockedAt" to FieldValue.serverTimestamp(),
-          "updatedAt" to FieldValue.serverTimestamp(),
-        ),
-      ).await()
+      val existingSnap = try {
+        db.collection("blocked_devices").document(targetDeviceId).get(Source.SERVER).await()
+      } catch (_: Exception) {
+        null
+      }
+      val batch = db.batch()
+      val payload = mutableMapOf<String, Any>(
+        "deviceId" to targetDeviceId,
+        "deviceName" to cleanName,
+        "reason" to reason.trim().ifBlank { "Blocked by Admin" }.take(200),
+        "blocked" to true,
+        "updatedAt" to FieldValue.serverTimestamp(),
+      )
+      appendAdminOpIfNeeded(batch, "BLOCK_DEVICE", payload)
+      if (existingSnap != null && existingSnap.exists()) {
+        batch.update(db.collection("blocked_devices").document(targetDeviceId), payload)
+      } else {
+        payload["blockedAt"] = FieldValue.serverTimestamp()
+        batch.set(db.collection("blocked_devices").document(targetDeviceId), payload)
+      }
+      cachedOnlineSession?.listToken?.takeIf { HEX64_REGEX.matches(it) }?.let { token ->
+        batch.set(
+          db.collection("admin_spaces").document(token).collection("blocked").document(targetDeviceId),
+          mapOf("deviceId" to targetDeviceId, "createdAt" to FieldValue.serverTimestamp()),
+        )
+      }
+      batch.commit().await()
+      adminKeysRefreshSignal.tryEmit(Unit)
       Result.success(Unit)
     } catch (e: CancellationException) {
       throw e
@@ -866,8 +1676,26 @@ class VipAndPresenceRepository(
   suspend fun adminUnblockDevice(targetDeviceId: String): Result<Unit> {
     val blockPath = "blocked_devices/$targetDeviceId"
     return try {
-      requireAdminUid()
-      db.collection("blocked_devices").document(targetDeviceId).delete().await()
+      val isGoogle = checkIsGoogleAdmin()
+      val token = cachedOnlineSession?.listToken.orEmpty()
+      val batch = db.batch()
+      if (isGoogle) {
+        batch.delete(db.collection("blocked_devices").document(targetDeviceId))
+      } else {
+        val payload = mutableMapOf<String, Any>(
+          "blocked" to false,
+          "updatedAt" to FieldValue.serverTimestamp(),
+        )
+        appendAdminOpIfNeeded(batch, "UNBLOCK_DEVICE", payload)
+        batch.update(db.collection("blocked_devices").document(targetDeviceId), payload)
+      }
+      if (HEX64_REGEX.matches(token)) {
+        batch.delete(
+          db.collection("admin_spaces").document(token).collection("blocked").document(targetDeviceId),
+        )
+      }
+      batch.commit().await()
+      adminKeysRefreshSignal.tryEmit(Unit)
       Result.success(Unit)
     } catch (e: CancellationException) {
       throw e
@@ -906,19 +1734,30 @@ class VipAndPresenceRepository(
   suspend fun updateGlobalAppConfig(
     maintenanceMode: Boolean,
     vipOnlyLaunch: Boolean,
+    terminalInputLocked: Boolean,
     announcement: String,
+    forceUpdateUrl: String,
   ): Result<Unit> {
+    val cleanUpdateUrl = sanitizeHttpUrl(forceUpdateUrl)
+    if (forceUpdateUrl.isNotBlank() && cleanUpdateUrl.isBlank()) {
+      return Result.failure(
+        IllegalArgumentException("Force Update লিংক অবশ্যই https:// বা http:// দিয়ে শুরু হতে হবে।"),
+      )
+    }
     val docPath = "app_config/global"
     return try {
-      requireAdminUid()
-      db.collection("app_config").document("global").set(
-        mapOf(
-          "maintenanceMode" to maintenanceMode,
-          "vipOnlyLaunch" to vipOnlyLaunch,
-          "announcement" to announcement.trim().take(300),
-          "updatedAt" to FieldValue.serverTimestamp(),
-        ),
-      ).await()
+      val batch = db.batch()
+      val payload = mutableMapOf<String, Any>(
+        "maintenanceMode" to maintenanceMode,
+        "vipOnlyLaunch" to vipOnlyLaunch,
+        "terminalInputLocked" to terminalInputLocked,
+        "announcement" to announcement.trim().take(300),
+        "forceUpdateUrl" to cleanUpdateUrl,
+        "updatedAt" to FieldValue.serverTimestamp(),
+      )
+      appendAdminOpIfNeeded(batch, "UPDATE_CONFIG", payload)
+      batch.set(db.collection("app_config").document("global"), payload)
+      batch.commit().await()
       Result.success(Unit)
     } catch (e: CancellationException) {
       throw e
@@ -939,5 +1778,19 @@ class VipAndPresenceRepository(
   companion object {
     const val ADMIN_EMAIL = "mdrajababo953@gmail.com"
     val KEY_REGEX = Regex("^[a-zA-Z0-9_\\-]{4,64}$")
+    val HEX64_REGEX = Regex("^[a-f0-9]{64}$")
+
+    private const val PREFS_NAME = "admin_session_prefs"
+    private const val KEY_SESSION_ID = "session_id"
+    private const val KEY_LIST_TOKEN = "list_token"
+    private const val KEY_ADMIN_EMAIL = "admin_email"
+    private const val KEY_PASS_VERSION = "password_version"
+
+    fun sanitizeHttpUrl(raw: String): String {
+      val trimmed = raw.trim().take(500)
+      if (trimmed.isEmpty()) return ""
+      val lower = trimmed.lowercase()
+      return if (lower.startsWith("https://") || lower.startsWith("http://")) trimmed else ""
+    }
   }
 }
