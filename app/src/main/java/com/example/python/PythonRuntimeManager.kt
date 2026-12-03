@@ -124,6 +124,11 @@ object PythonRuntimeManager {
     _terminalLines.value = emptyList()
   }
 
+  fun setTerminalMaxLines(limit: Int) {
+    terminalBuffer.setMaxLines(limit)
+    _terminalLines.value = terminalBuffer.snapshot()
+  }
+
   private fun ephemeralRootDir(context: Context): File {
     return File(context.noBackupFilesDir, ".sys/.v3")
   }

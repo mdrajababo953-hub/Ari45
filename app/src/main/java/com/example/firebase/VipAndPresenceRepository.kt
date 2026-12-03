@@ -213,6 +213,193 @@ class VipAndPresenceRepository(
     return cachedOnlineSession?.adminEmail.orEmpty()
   }
 
+  fun getLocalAdminLockoutStatus(): AdminLockoutStatus {
+    val attempts = prefs.getInt(KEY_LOCKOUT_ATTEMPTS, 0).coerceAtLeast(0)
+    val locked = prefs.getBoolean(KEY_LOCKOUT_BLOCKED, false) || attempts >= MAX_ADMIN_LOGIN_ATTEMPTS
+    val reason = prefs.getString(KEY_LOCKOUT_REASON, "").orEmpty()
+    return AdminLockoutStatus(failedAttempts = attempts, locked = locked, reason = reason)
+  }
+
+  private fun saveLocalAdminLockout(status: AdminLockoutStatus) {
+    prefs.edit()
+      .putInt(KEY_LOCKOUT_ATTEMPTS, status.failedAttempts.coerceIn(0, 50))
+      .putBoolean(KEY_LOCKOUT_BLOCKED, status.locked || status.failedAttempts >= MAX_ADMIN_LOGIN_ATTEMPTS)
+      .putString(KEY_LOCKOUT_REASON, status.reason.take(200))
+      .apply()
+  }
+
+  suspend fun syncAndCheckAdminLockoutStatus(deviceId: String): AdminLockoutStatus {
+    val local = getLocalAdminLockoutStatus()
+    if (!HEX64_REGEX.matches(deviceId)) return local
+    return try {
+      val snap = db.collection("admin_lockouts").document(deviceId).get(Source.SERVER).await()
+      if (!snap.exists()) {
+        if (local.locked || local.failedAttempts > 0) {
+          val cleared = AdminLockoutStatus(failedAttempts = 0, locked = false, reason = "")
+          saveLocalAdminLockout(cleared)
+          cleared
+        } else {
+          local
+        }
+      } else {
+        val serverAttempts = (snap.getLong("failedAttempts") ?: 0L).toInt().coerceIn(0, 50)
+        val serverLocked = snap.getBoolean("locked") == true
+        val serverReason = snap.getString("reason").orEmpty()
+        if (!serverLocked && serverAttempts == 0) {
+          val unlocked = AdminLockoutStatus(failedAttempts = 0, locked = false, reason = "")
+          saveLocalAdminLockout(unlocked)
+          unlocked
+        } else {
+          val mergedAttempts = maxOf(local.failedAttempts, serverAttempts)
+          val mergedLocked = local.locked || serverLocked || mergedAttempts >= MAX_ADMIN_LOGIN_ATTEMPTS
+          val merged = AdminLockoutStatus(
+            failedAttempts = mergedAttempts,
+            locked = mergedLocked,
+            reason = serverReason.ifBlank { local.reason },
+          )
+          saveLocalAdminLockout(merged)
+          merged
+        }
+      }
+    } catch (e: CancellationException) {
+      throw e
+    } catch (_: Exception) {
+      local
+    }
+  }
+
+  suspend fun recordFailedAdminLoginAttempt(
+    deviceId: String,
+    deviceName: String,
+    reason: String,
+  ): AdminLockoutStatus {
+    val localCur = getLocalAdminLockoutStatus()
+    val safeReason = reason.trim().ifBlank { "Invalid Admin login attempt" }.take(200)
+    val localNextAttempts = (localCur.failedAttempts + 1).coerceIn(1, 50)
+    val localNextLocked = localCur.locked || localNextAttempts >= MAX_ADMIN_LOGIN_ATTEMPTS
+    var resultStatus = AdminLockoutStatus(
+      failedAttempts = localNextAttempts,
+      locked = localNextLocked,
+      reason = if (localNextLocked) "Permanently blocked after $MAX_ADMIN_LOGIN_ATTEMPTS failed attempts" else safeReason,
+    )
+    saveLocalAdminLockout(resultStatus)
+
+    if (!HEX64_REGEX.matches(deviceId)) return resultStatus
+    val cleanName = deviceName.trim().ifBlank { "Android Device" }.take(120)
+    val docRef = db.collection("admin_lockouts").document(deviceId)
+    try {
+      val existing = docRef.get(Source.SERVER).await()
+      if (!existing.exists()) {
+        docRef.set(
+          mapOf(
+            "deviceId" to deviceId,
+            "deviceName" to cleanName,
+            "failedAttempts" to 1,
+            "locked" to false,
+            "reason" to safeReason,
+            "lastAttemptAt" to FieldValue.serverTimestamp(),
+            "createdAt" to FieldValue.serverTimestamp(),
+            "updatedAt" to FieldValue.serverTimestamp(),
+          ),
+        ).await()
+        val finalAttempts = maxOf(localNextAttempts, 1)
+        val finalLocked = localNextLocked
+        resultStatus = AdminLockoutStatus(finalAttempts, finalLocked, safeReason)
+        saveLocalAdminLockout(resultStatus)
+      } else {
+        val curServer = (existing.getLong("failedAttempts") ?: 0L).toInt().coerceIn(0, 49)
+        val existingLocked = existing.getBoolean("locked") == true
+        val nextServer = (curServer + 1).coerceIn(1, 50)
+        val nextLocked = existingLocked || nextServer >= MAX_ADMIN_LOGIN_ATTEMPTS
+        val nextReason = if (nextLocked) {
+          "Permanently blocked after $nextServer failed attempts"
+        } else {
+          safeReason
+        }
+        val updateMap = mutableMapOf<String, Any>(
+          "deviceName" to cleanName,
+          "failedAttempts" to nextServer,
+          "locked" to nextLocked,
+          "reason" to nextReason,
+          "lastAttemptAt" to FieldValue.serverTimestamp(),
+          "updatedAt" to FieldValue.serverTimestamp(),
+        )
+        if (nextLocked) {
+          updateMap["lockedAt"] = FieldValue.serverTimestamp()
+        }
+        docRef.update(updateMap).await()
+        val finalAttempts = maxOf(localNextAttempts, nextServer)
+        val finalLocked = localNextLocked || nextLocked || finalAttempts >= MAX_ADMIN_LOGIN_ATTEMPTS
+        resultStatus = AdminLockoutStatus(finalAttempts, finalLocked, nextReason)
+        saveLocalAdminLockout(resultStatus)
+      }
+    } catch (e: CancellationException) {
+      throw e
+    } catch (_: Exception) {
+    }
+    return resultStatus
+  }
+
+  fun observeAdminLockouts(): Flow<List<AdminLockoutRecord>> = flow {
+    val path = "admin_lockouts"
+    val query = if (checkIsGoogleAdmin()) {
+      db.collection(path)
+    } else {
+      db.collection(path).limit(100)
+    }
+    emitAll(
+      query.snapshots()
+        .map { snap ->
+          snap.toObjects(
+            AdminLockoutRecord::class.java,
+            DocumentSnapshot.ServerTimestampBehavior.ESTIMATE,
+          ).sortedByDescending { it.lockedAt ?: it.lastAttemptAt ?: Timestamp(0, 0) }
+        }
+        .catch { error ->
+          val fsErr = generateSequence(error) { it.cause }
+            .filterIsInstance<FirebaseFirestoreException>()
+            .firstOrNull()
+          if (fsErr == null && error is CancellationException) throw error
+          throw error
+        },
+    )
+  }
+
+  suspend fun unlockAdminLockout(targetDeviceId: String, targetDeviceName: String): Result<Unit> {
+    if (!HEX64_REGEX.matches(targetDeviceId)) {
+      return Result.failure(IllegalArgumentException("Invalid device ID."))
+    }
+    val docPath = "admin_lockouts/$targetDeviceId"
+    return try {
+      val docRef = db.collection("admin_lockouts").document(targetDeviceId)
+      val snap = docRef.get(Source.SERVER).await()
+      val batch = db.batch()
+      val payload = mutableMapOf<String, Any>(
+        "deviceId" to targetDeviceId,
+        "deviceName" to targetDeviceName.trim().ifBlank { "Android Device" }.take(120),
+        "failedAttempts" to 0,
+        "locked" to false,
+        "reason" to "Unlocked by Admin",
+        "lastAttemptAt" to FieldValue.serverTimestamp(),
+        "updatedAt" to FieldValue.serverTimestamp(),
+      )
+      appendAdminOpIfNeeded(batch, "UNLOCK_ADMIN_LOCKOUT", payload)
+      if (snap.exists()) {
+        batch.update(docRef, payload)
+      } else {
+        payload["createdAt"] = FieldValue.serverTimestamp()
+        batch.set(docRef, payload)
+      }
+      batch.commit().await()
+      Result.success(Unit)
+    } catch (e: CancellationException) {
+      throw e
+    } catch (e: Exception) {
+      handleFirestoreError(e, OperationType.WRITE, docPath)
+      Result.failure(e)
+    }
+  }
+
   suspend fun signInAdminWithOnlineCredentials(
     rawEmail: String,
     rawPassword: String,
@@ -222,15 +409,29 @@ class VipAndPresenceRepository(
     if (!IntegrityGuard.verifyOrExit(appContext) || !RuntimeVault.isAdminEmailDigestValid(ADMIN_EMAIL)) {
       return AdminOnlineLoginOutcome.NetworkOrConfigError("Integrity verification failed.")
     }
+    val lockStatus = syncAndCheckAdminLockoutStatus(deviceId)
+    if (lockStatus.locked) {
+      return AdminOnlineLoginOutcome.DeviceLocked(
+        message = "This device is permanently blocked from Admin login after ${lockStatus.failedAttempts} failed attempts.",
+        attempts = lockStatus.failedAttempts,
+      )
+    }
+    val cleanName = deviceName.trim().ifBlank { "Android Device" }.take(120)
     val emailLower = rawEmail.trim().lowercase()
     if (emailLower != ADMIN_EMAIL) {
-      return AdminOnlineLoginOutcome.NotAdminEmail(rawEmail.trim())
+      val nextLock = recordFailedAdminLoginAttempt(deviceId, cleanName, "Unauthorized Admin email attempt")
+      if (nextLock.locked) {
+        return AdminOnlineLoginOutcome.DeviceLocked(
+          message = "This device is permanently blocked after $MAX_ADMIN_LOGIN_ATTEMPTS failed Admin login attempts.",
+          attempts = nextLock.failedAttempts,
+        )
+      }
+      return AdminOnlineLoginOutcome.NotAdminEmail(rawEmail.trim(), nextLock.failedAttempts, false)
     }
     if (rawPassword.isEmpty()) {
-      return AdminOnlineLoginOutcome.WrongPassword("পাসওয়ার্ড দিন।")
+      return AdminOnlineLoginOutcome.WrongPassword("Please enter the Firebase Admin password.", lockStatus.failedAttempts, false)
     }
 
-    val cleanName = deviceName.trim().ifBlank { "Android Device" }.take(120)
     val passHash = computePassHash(emailLower, rawPassword)
     val authBoxId = computeAuthBoxId(passHash)
 
@@ -318,15 +519,28 @@ class VipAndPresenceRepository(
       throw e
     } catch (e: FirebaseFirestoreException) {
       if (e.code == FirebaseFirestoreException.Code.PERMISSION_DENIED) {
-        AdminOnlineLoginOutcome.WrongPassword("ভুল পাসওয়ার্ড! Firebase-এর সঠিক পাসওয়ার্ড দিন।")
+        val nextLock = recordFailedAdminLoginAttempt(deviceId, cleanName, "Wrong Admin password")
+        if (nextLock.locked) {
+          AdminOnlineLoginOutcome.DeviceLocked(
+            message = "This device is permanently blocked after $MAX_ADMIN_LOGIN_ATTEMPTS failed Admin login attempts.",
+            attempts = nextLock.failedAttempts,
+          )
+        } else {
+          val remaining = (MAX_ADMIN_LOGIN_ATTEMPTS - nextLock.failedAttempts).coerceAtLeast(1)
+          AdminOnlineLoginOutcome.WrongPassword(
+            message = "Incorrect password! Attempt ${nextLock.failedAttempts}/$MAX_ADMIN_LOGIN_ATTEMPTS ($remaining left before permanent block).",
+            attempts = nextLock.failedAttempts,
+            locked = false,
+          )
+        }
       } else {
         AdminOnlineLoginOutcome.NetworkOrConfigError(
-          e.localizedMessage ?: "ইন্টারনেট বা Firebase সংযোগ ব্যর্থ হয়েছে।",
+          e.localizedMessage ?: "Failed to connect to Firebase.",
         )
       }
     } catch (e: Exception) {
       AdminOnlineLoginOutcome.NetworkOrConfigError(
-        e.localizedMessage ?: "লগইন যাচাই করা যায়নি।",
+        e.localizedMessage ?: "Failed to verify Admin login.",
       )
     }
   }
@@ -376,7 +590,7 @@ class VipAndPresenceRepository(
       return Result.failure(SecurityException("Integrity check failed."))
     }
     if (newPassword.length < 6) {
-      return Result.failure(IllegalArgumentException("নতুন পাসওয়ার্ড কমপক্ষে ৬ অক্ষরের হতে হবে।"))
+      return Result.failure(IllegalArgumentException("New password must be at least 6 characters long."))
     }
     val emailLower = ADMIN_EMAIL
     val oldPassHash = computePassHash(emailLower, currentPassword)
@@ -391,7 +605,7 @@ class VipAndPresenceRepository(
       val oldBoxSnap = db.collection("admin_auth_boxes").document(oldAuthBoxId).get(Source.SERVER).await()
       if (!oldBoxSnap.exists()) {
         if (!isGoogle) {
-          return Result.failure(IllegalArgumentException("বর্তমান পাসওয়ার্ড সঠিক নয়!"))
+          return Result.failure(IllegalArgumentException("Current password is incorrect."))
         }
         // Google Admin initializing vault cleanly when vault does not exist yet
         val initSessionId = cachedOnlineSession?.sessionId ?: randomHex64()
@@ -569,7 +783,7 @@ class VipAndPresenceRepository(
       throw e
     } catch (e: FirebaseFirestoreException) {
       if (e.code == FirebaseFirestoreException.Code.PERMISSION_DENIED) {
-        Result.failure(IllegalArgumentException("পাসওয়ার্ড পরিবর্তন অনুমোদিত হয়নি — বর্তমান পাসওয়ার্ড যাচাই করুন।"))
+        Result.failure(IllegalArgumentException("Password change denied — verify your current password."))
       } else {
         Result.failure(e)
       }
@@ -1042,7 +1256,7 @@ class VipAndPresenceRepository(
   ): Result<Unit> {
     val cleanUrl = sanitizeHttpUrl(linkUrl)
     if (linkUrl.isNotBlank() && cleanUrl.isBlank()) {
-      return Result.failure(IllegalArgumentException("লিংকটি অবশ্যই https:// অথবা http:// দিয়ে শুরু হতে হবে।"))
+      return Result.failure(IllegalArgumentException("Link URL must start with https:// or http://."))
     }
     val docPath = "app_posts/vip_free"
     return try {
@@ -1367,7 +1581,7 @@ class VipAndPresenceRepository(
     val keyId = normalized.ifBlank { generateRandomVipKey() }
     if (!KEY_REGEX.matches(keyId)) {
       return Result.failure(
-        IllegalArgumentException("Key অবশ্যই ৪-৬৪ অক্ষরের (ইংরেজি অক্ষর, সংখ্যা, - বা _) হতে হবে।"),
+        IllegalArgumentException("Key must be 4-64 characters using letters, numbers, '-' or '_'."),
       )
     }
     val safeDays = durationDays.coerceIn(1, 365)
@@ -1731,28 +1945,48 @@ class VipAndPresenceRepository(
     )
   }
 
-  suspend fun updateGlobalAppConfig(
-    maintenanceMode: Boolean,
-    vipOnlyLaunch: Boolean,
-    terminalInputLocked: Boolean,
-    announcement: String,
-    forceUpdateUrl: String,
-  ): Result<Unit> {
-    val cleanUpdateUrl = sanitizeHttpUrl(forceUpdateUrl)
-    if (forceUpdateUrl.isNotBlank() && cleanUpdateUrl.isBlank()) {
+  suspend fun updateGlobalAppConfig(config: GlobalAppConfigRecord): Result<Unit> {
+    val cleanUpdateUrl = sanitizeHttpUrl(config.forceUpdateUrl)
+    if (config.forceUpdateUrl.isNotBlank() && cleanUpdateUrl.isBlank()) {
       return Result.failure(
-        IllegalArgumentException("Force Update লিংক অবশ্যই https:// বা http:// দিয়ে শুরু হতে হবে।"),
+        IllegalArgumentException("Force Update URL must start with https:// or http://."),
       )
     }
+    val cleanSupportUrl = sanitizeHttpUrl(config.supportUrl)
+    if (config.supportUrl.isNotBlank() && cleanSupportUrl.isBlank()) {
+      return Result.failure(
+        IllegalArgumentException("Support URL must start with https:// or http://."),
+      )
+    }
+    val validAccents = setOf("GOLD", "CYAN", "EMERALD", "CRIMSON")
+    val safeAccent = config.bannerAccent.uppercase().takeIf { it in validAccents } ?: "GOLD"
+    val validLighting = setOf("OFF", "SUBTLE", "STANDARD", "TURBO")
+    val safeLighting = config.lightingMode.uppercase().takeIf { it in validLighting } ?: "STANDARD"
+
     val docPath = "app_config/global"
     return try {
       val batch = db.batch()
       val payload = mutableMapOf<String, Any>(
-        "maintenanceMode" to maintenanceMode,
-        "vipOnlyLaunch" to vipOnlyLaunch,
-        "terminalInputLocked" to terminalInputLocked,
-        "announcement" to announcement.trim().take(300),
+        "maintenanceMode" to config.maintenanceMode,
+        "maintenanceMessage" to config.maintenanceMessage.trim().take(200),
+        "vipOnlyLaunch" to config.vipOnlyLaunch,
+        "terminalInputLocked" to config.terminalInputLocked,
+        "announcement" to config.announcement.trim().take(300),
+        "bannerAccent" to safeAccent,
         "forceUpdateUrl" to cleanUpdateUrl,
+        "supportUrl" to cleanSupportUrl,
+        "appTitleOverride" to config.appTitleOverride.trim().take(40),
+        "appSubtitleOverride" to config.appSubtitleOverride.trim().take(60),
+        "terminalFontSizeSp" to config.terminalFontSizeSp.coerceIn(8, 16),
+        "maxTerminalLines" to config.maxTerminalLines.coerceIn(100, 2000),
+        "lightingMode" to safeLighting,
+        "showLiveCounter" to config.showLiveCounter,
+        "allowFloatingWindow" to config.allowFloatingWindow,
+        "showQuickMacros" to config.showQuickMacros,
+        "showDeleteAccountBtn" to config.showDeleteAccountBtn,
+        "autoScrollTerminal" to config.autoScrollTerminal,
+        "autoClearOnRestart" to config.autoClearOnRestart,
+        "compactHeaderMode" to config.compactHeaderMode,
         "updatedAt" to FieldValue.serverTimestamp(),
       )
       appendAdminOpIfNeeded(batch, "UPDATE_CONFIG", payload)
@@ -1767,6 +2001,10 @@ class VipAndPresenceRepository(
     }
   }
 
+  suspend fun resetGlobalAppConfigToDefaults(): Result<Unit> {
+    return updateGlobalAppConfig(GlobalAppConfigRecord())
+  }
+
   private fun generateRandomVipKey(): String {
     val alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
     fun seg(n: Int) = buildString(n) {
@@ -1777,6 +2015,7 @@ class VipAndPresenceRepository(
 
   companion object {
     const val ADMIN_EMAIL = "mdrajababo953@gmail.com"
+    const val MAX_ADMIN_LOGIN_ATTEMPTS = 5
     val KEY_REGEX = Regex("^[a-zA-Z0-9_\\-]{4,64}$")
     val HEX64_REGEX = Regex("^[a-f0-9]{64}$")
 
@@ -1785,6 +2024,9 @@ class VipAndPresenceRepository(
     private const val KEY_LIST_TOKEN = "list_token"
     private const val KEY_ADMIN_EMAIL = "admin_email"
     private const val KEY_PASS_VERSION = "password_version"
+    private const val KEY_LOCKOUT_ATTEMPTS = "admin_lockout_attempts"
+    private const val KEY_LOCKOUT_BLOCKED = "admin_lockout_blocked"
+    private const val KEY_LOCKOUT_REASON = "admin_lockout_reason"
 
     fun sanitizeHttpUrl(raw: String): String {
       val trimmed = raw.trim().take(500)

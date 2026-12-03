@@ -33,6 +33,7 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
@@ -82,11 +83,13 @@ internal fun VipAccessDialog(
   vipState: VipAccessState,
   vipErrorMessage: String?,
   vipFreePost: VipFreePostRecord,
+  supportUrl: String = "",
   rgbSweepBrush: Brush,
   rgbAngle: Float,
   onClearError: () -> Unit,
   onActivateKey: (String) -> Unit,
   onOpenFreePostLink: (String) -> Unit,
+  onOpenSupportUrl: (String) -> Unit = {},
   onDismiss: () -> Unit,
 ) {
   val context = LocalContext.current
@@ -509,6 +512,31 @@ internal fun VipAccessDialog(
                 style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold),
               )
             }
+          }
+        }
+
+        if (supportUrl.isNotBlank()) {
+          Spacer(modifier = Modifier.height(10.dp))
+          OutlinedButton(
+            onClick = { onOpenSupportUrl(supportUrl) },
+            shape = RoundedCornerShape(999.dp),
+            border = BorderStroke(1.dp, ElectricCyan.copy(alpha = 0.6f)),
+            colors = ButtonDefaults.outlinedButtonColors(contentColor = ElectricCyan),
+            modifier = Modifier
+              .fillMaxWidth()
+              .height(48.dp)
+              .testTag("vip_support_button"),
+          ) {
+            Icon(
+              imageVector = AppIcons.HeadsetMic,
+              contentDescription = null,
+              modifier = Modifier.size(16.dp),
+            )
+            Spacer(modifier = Modifier.width(6.dp))
+            Text(
+              text = "Contact Admin Support",
+              style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
+            )
           }
         }
 

@@ -214,16 +214,56 @@ service cloud.firestore {
              data.updatedAt <= request.time;
     }
 
+    function isDeviceAdminLocked(deviceId) {
+      return isValidDeviceId(deviceId) &&
+             exists(/databases/$(database)/documents/admin_lockouts/$(deviceId)) &&
+             get(/databases/$(database)/documents/admin_lockouts/$(deviceId)).data.locked == true;
+    }
+
+    function isValidAdminLockout(data) {
+      return isValidDeviceId(data.deviceId) &&
+             data.deviceName is string &&
+             data.deviceName.size() >= 1 && data.deviceName.size() <= 120 &&
+             data.failedAttempts is int &&
+             data.failedAttempts >= 0 && data.failedAttempts <= 50 &&
+             data.locked is bool &&
+             (!('reason' in data) || (data.reason is string && data.reason.size() <= 200)) &&
+             (!('lastOpId' in data) || isValidHex64(data.lastOpId)) &&
+             data.lastAttemptAt is timestamp && data.lastAttemptAt <= request.time &&
+             data.createdAt is timestamp && data.createdAt <= request.time &&
+             data.updatedAt is timestamp && data.updatedAt <= request.time &&
+             (!('lockedAt' in data) || (data.lockedAt is timestamp && data.lockedAt <= request.time));
+    }
+
     function isValidAppConfig(data) {
       return (!('maintenanceMode' in data) || data.maintenanceMode is bool) &&
+             (!('maintenanceMessage' in data) || (data.maintenanceMessage is string && data.maintenanceMessage.size() <= 200)) &&
              (!('vipOnlyLaunch' in data) || data.vipOnlyLaunch is bool) &&
              (!('terminalInputLocked' in data) || data.terminalInputLocked is bool) &&
              (!('announcement' in data) || (data.announcement is string && data.announcement.size() <= 300)) &&
+             (!('bannerAccent' in data) || data.bannerAccent in ['GOLD', 'CYAN', 'EMERALD', 'CRIMSON']) &&
              (!('forceUpdateUrl' in data) || (
                data.forceUpdateUrl is string &&
                data.forceUpdateUrl.size() <= 500 &&
                (data.forceUpdateUrl == '' || data.forceUpdateUrl.matches('^https?://.+'))
              )) &&
+             (!('supportUrl' in data) || (
+               data.supportUrl is string &&
+               data.supportUrl.size() <= 500 &&
+               (data.supportUrl == '' || data.supportUrl.matches('^https?://.+'))
+             )) &&
+             (!('appTitleOverride' in data) || (data.appTitleOverride is string && data.appTitleOverride.size() <= 40)) &&
+             (!('appSubtitleOverride' in data) || (data.appSubtitleOverride is string && data.appSubtitleOverride.size() <= 60)) &&
+             (!('terminalFontSizeSp' in data) || (data.terminalFontSizeSp is int && data.terminalFontSizeSp >= 8 && data.terminalFontSizeSp <= 16)) &&
+             (!('maxTerminalLines' in data) || (data.maxTerminalLines is int && data.maxTerminalLines >= 100 && data.maxTerminalLines <= 2000)) &&
+             (!('lightingMode' in data) || data.lightingMode in ['OFF', 'SUBTLE', 'STANDARD', 'TURBO']) &&
+             (!('showLiveCounter' in data) || data.showLiveCounter is bool) &&
+             (!('allowFloatingWindow' in data) || data.allowFloatingWindow is bool) &&
+             (!('showQuickMacros' in data) || data.showQuickMacros is bool) &&
+             (!('showDeleteAccountBtn' in data) || data.showDeleteAccountBtn is bool) &&
+             (!('autoScrollTerminal' in data) || data.autoScrollTerminal is bool) &&
+             (!('autoClearOnRestart' in data) || data.autoClearOnRestart is bool) &&
+             (!('compactHeaderMode' in data) || data.compactHeaderMode is bool) &&
              (!('lastOpId' in data) || isValidHex64(data.lastOpId)) &&
              data.updatedAt is timestamp && data.updatedAt <= request.time;
     }
@@ -487,13 +527,65 @@ service cloud.firestore {
       allow create, update: if configId == 'global' &&
                                incoming().keys().hasAll(['updatedAt']) &&
                                incoming().keys().hasOnly([
-                                 'maintenanceMode', 'vipOnlyLaunch', 'terminalInputLocked',
-                                 'announcement', 'forceUpdateUrl', 'lastOpId', 'updatedAt'
+                                 'maintenanceMode', 'maintenanceMessage', 'vipOnlyLaunch', 'terminalInputLocked',
+                                 'announcement', 'bannerAccent', 'forceUpdateUrl', 'supportUrl',
+                                 'appTitleOverride', 'appSubtitleOverride', 'terminalFontSizeSp', 'maxTerminalLines',
+                                 'lightingMode', 'showLiveCounter', 'allowFloatingWindow', 'showQuickMacros',
+                                 'showDeleteAccountBtn', 'autoScrollTerminal', 'autoClearOnRestart', 'compactHeaderMode',
+                                 'lastOpId', 'updatedAt'
                                ]) &&
                                isValidAppConfig(incoming()) &&
                                isAdminAuthorizedForWrite('UPDATE_CONFIG');
 
       allow delete: if false;
+    }
+
+    match /admin_lockouts/{deviceId} {
+      allow get: if isValidDeviceId(deviceId);
+      allow list: if isGoogleAdmin() || (
+        request.query.limit != null &&
+        request.query.limit >= 1 &&
+        request.query.limit <= 100
+      );
+
+      allow create: if isValidDeviceId(deviceId) &&
+                       incoming().deviceId == deviceId &&
+                       incoming().keys().hasAll([
+                         'deviceId', 'deviceName', 'failedAttempts', 'locked',
+                         'lastAttemptAt', 'createdAt', 'updatedAt'
+                       ]) &&
+                       incoming().keys().hasOnly([
+                         'deviceId', 'deviceName', 'failedAttempts', 'locked', 'reason',
+                         'lastOpId', 'lastAttemptAt', 'lockedAt', 'createdAt', 'updatedAt'
+                       ]) &&
+                       isValidAdminLockout(incoming()) && (
+                         isAdminAuthorizedForWrite('UNLOCK_ADMIN_LOCKOUT') ||
+                         (
+                           incoming().failedAttempts == 1 &&
+                           incoming().locked == false
+                         )
+                       );
+
+      allow update: if isValidDeviceId(deviceId) &&
+                       incoming().deviceId == existing().deviceId &&
+                       incoming().createdAt == existing().createdAt &&
+                       incoming().keys().hasOnly([
+                         'deviceId', 'deviceName', 'failedAttempts', 'locked', 'reason',
+                         'lastOpId', 'lastAttemptAt', 'lockedAt', 'createdAt', 'updatedAt'
+                       ]) &&
+                       isValidAdminLockout(incoming()) && (
+                         isAdminAuthorizedForWrite('UNLOCK_ADMIN_LOCKOUT') ||
+                         (
+                           incoming().failedAttempts == existing().failedAttempts + 1 &&
+                           incoming().locked == (incoming().failedAttempts >= 5 || existing().locked == true) &&
+                           incoming().diff(existing()).affectedKeys().hasOnly([
+                             'deviceName', 'failedAttempts', 'locked', 'reason',
+                             'lastAttemptAt', 'lockedAt', 'updatedAt'
+                           ])
+                         )
+                       );
+
+      allow delete: if isGoogleAdmin() && isValidDeviceId(deviceId);
     }
 
     match /app_posts/{postId} {
@@ -606,6 +698,7 @@ service cloud.firestore {
 
       allow create: if isValidHex64(sessionId) &&
                        incoming().sessionId == sessionId &&
+                       !isDeviceAdminLocked(incoming().deviceId) &&
                        incoming().keys().hasAll([
                          'sessionId', 'deviceId', 'deviceName', 'adminEmail',
                          'passHash', 'listToken', 'passwordVersion', 'createdAt', 'updatedAt'

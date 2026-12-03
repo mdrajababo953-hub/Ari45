@@ -488,14 +488,166 @@ test("Global app_config enforces safe forceUpdateUrl, terminalInputLocked, and r
   await assertSucceeds(
     adminDb().collection("app_config").doc("global").set({
       maintenanceMode: false,
+      maintenanceMessage: "Scheduled upgrade at midnight",
       vipOnlyLaunch: true,
       terminalInputLocked: true,
       announcement: "Server VIP Lock Enabled",
+      bannerAccent: "CYAN",
       forceUpdateUrl: "https://t.me/ariyan_glory_pro",
+      supportUrl: "https://t.me/ariyan_support",
+      appTitleOverride: "ARIYAN STUDIO PRO",
+      appSubtitleOverride: "VIP CLOUD ENGINE",
+      terminalFontSizeSp: 11,
+      maxTerminalLines: 1000,
+      lightingMode: "TURBO",
+      showLiveCounter: true,
+      allowFloatingWindow: true,
+      showQuickMacros: true,
+      showDeleteAccountBtn: false,
+      autoScrollTerminal: true,
+      autoClearOnRestart: true,
+      compactHeaderMode: false,
+      updatedAt: past,
+    })
+  );
+
+  // Invalid customization bounds must fail
+  await assertFails(
+    adminDb().collection("app_config").doc("global").set({
+      lightingMode: "ULTRA_MEGA_INVALID",
+      terminalFontSizeSp: 99,
       updatedAt: past,
     })
   );
 
   await assertSucceeds(client.collection("app_config").doc("global").get());
 });
+
+test("Brute-force lockout: 5 failed attempts lock device and block admin_sessions creation until Admin unlocks", async () => {
+  const client = deviceDb();
+  const past = new Date(Date.now() - 2000);
+  const lockoutRef = client.collection("admin_lockouts").doc(DEVICE_A);
+
+  // Cannot create forged lockout with failedAttempts != 1 or locked == true
+  await assertFails(
+    lockoutRef.set({
+      deviceId: DEVICE_A,
+      deviceName: "Attacker Phone",
+      failedAttempts: 5,
+      locked: true,
+      reason: "Forged",
+      lastAttemptAt: past,
+      createdAt: past,
+      updatedAt: past,
+    })
+  );
+
+  // Attempt 1 (valid create)
+  await assertSucceeds(
+    lockoutRef.set({
+      deviceId: DEVICE_A,
+      deviceName: "Attacker Phone",
+      failedAttempts: 1,
+      locked: false,
+      reason: "Wrong admin password",
+      lastAttemptAt: past,
+      createdAt: past,
+      updatedAt: past,
+    })
+  );
+
+  // Attempts 2..4 increment cleanly
+  for (let count = 2; count <= 4; count++) {
+    await assertSucceeds(
+      lockoutRef.update({
+        deviceName: "Attacker Phone",
+        failedAttempts: count,
+        locked: false,
+        reason: "Wrong admin password",
+        lastAttemptAt: new Date(Date.now() - 500),
+        updatedAt: new Date(Date.now() - 500),
+      })
+    );
+  }
+
+  // Attempt 5 must set locked: true (setting locked: false at attempt 5 is rejected)
+  await assertFails(
+    lockoutRef.update({
+      deviceName: "Attacker Phone",
+      failedAttempts: 5,
+      locked: false,
+      reason: "Try bypass lock",
+      lastAttemptAt: new Date(Date.now() - 300),
+      updatedAt: new Date(Date.now() - 300),
+    })
+  );
+
+  await assertSucceeds(
+    lockoutRef.update({
+      deviceName: "Attacker Phone",
+      failedAttempts: 5,
+      locked: true,
+      reason: "Blocked after 5 failed Admin login attempts",
+      lastAttemptAt: new Date(Date.now() - 300),
+      lockedAt: new Date(Date.now() - 300),
+      updatedAt: new Date(Date.now() - 300),
+    })
+  );
+
+  // Non-admin attacker CANNOT self-unlock or reset counter!
+  await assertFails(
+    lockoutRef.update({
+      deviceName: "Attacker Phone",
+      failedAttempts: 0,
+      locked: false,
+      reason: "Self unlock",
+      lastAttemptAt: new Date(Date.now() - 100),
+      updatedAt: new Date(Date.now() - 100),
+    })
+  );
+
+  // Locked device CANNOT create an admin_sessions doc even with the REAL password hash!
+  const realHash = hashAdminPassword(ADMIN_EMAIL, ["nobita", "@#$", "321"].join(""));
+  const blockedSessionId = randomHex64();
+  await assertFails(
+    client.collection("admin_sessions").doc(blockedSessionId).set({
+      sessionId: blockedSessionId,
+      deviceId: DEVICE_A,
+      deviceName: "Attacker Phone",
+      adminEmail: ADMIN_EMAIL,
+      passHash: realHash,
+      listToken: randomHex64(),
+      passwordVersion: 1,
+      createdAt: new Date(Date.now() - 100),
+      updatedAt: new Date(Date.now() - 100),
+    })
+  );
+
+  // Real Admin unlocks the device -> login succeeds again
+  await assertSucceeds(
+    adminDb().collection("admin_lockouts").doc(DEVICE_A).update({
+      deviceName: "Attacker Phone",
+      failedAttempts: 0,
+      locked: false,
+      reason: "Unlocked by Admin",
+      lastAttemptAt: new Date(Date.now() - 50),
+      updatedAt: new Date(Date.now() - 50),
+    })
+  );
+
+  await assertSucceeds(
+    client.collection("admin_sessions").doc(blockedSessionId).set({
+      sessionId: blockedSessionId,
+      deviceId: DEVICE_A,
+      deviceName: "Attacker Phone",
+      adminEmail: ADMIN_EMAIL,
+      passHash: realHash,
+      listToken: randomHex64(),
+      passwordVersion: 1,
+      createdAt: new Date(Date.now() - 20),
+      updatedAt: new Date(Date.now() - 20),
+    })
+  );
+});
+
 

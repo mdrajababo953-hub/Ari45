@@ -88,13 +88,49 @@ data class BlockedDeviceRecord(
 
 @Keep
 @IgnoreExtraProperties
+data class AdminLockoutRecord(
+  @DocumentId val id: String = "",
+  val deviceId: String = "",
+  val deviceName: String = "",
+  val failedAttempts: Int = 0,
+  val locked: Boolean = false,
+  val reason: String = "",
+  @ServerTimestamp val lastAttemptAt: Timestamp? = null,
+  @ServerTimestamp val lockedAt: Timestamp? = null,
+  @ServerTimestamp val createdAt: Timestamp? = null,
+  @ServerTimestamp val updatedAt: Timestamp? = null,
+)
+
+data class AdminLockoutStatus(
+  val failedAttempts: Int = 0,
+  val locked: Boolean = false,
+  val reason: String = "",
+)
+
+@Keep
+@IgnoreExtraProperties
 data class GlobalAppConfigRecord(
   @DocumentId val id: String = "global",
   val maintenanceMode: Boolean = false,
+  val maintenanceMessage: String = "",
   val vipOnlyLaunch: Boolean = false,
   val terminalInputLocked: Boolean = false,
   val announcement: String = "",
+  val bannerAccent: String = "GOLD",
   val forceUpdateUrl: String = "",
+  val supportUrl: String = "",
+  val appTitleOverride: String = "",
+  val appSubtitleOverride: String = "",
+  val terminalFontSizeSp: Int = 9,
+  val maxTerminalLines: Int = 450,
+  val lightingMode: String = "STANDARD",
+  val showLiveCounter: Boolean = true,
+  val allowFloatingWindow: Boolean = true,
+  val showQuickMacros: Boolean = true,
+  val showDeleteAccountBtn: Boolean = true,
+  val autoScrollTerminal: Boolean = true,
+  val autoClearOnRestart: Boolean = false,
+  val compactHeaderMode: Boolean = false,
   @ServerTimestamp val updatedAt: Timestamp? = null,
 )
 
@@ -121,8 +157,20 @@ data class AdminSessionHandle(
 
 sealed class AdminOnlineLoginOutcome {
   data class Success(val session: AdminSessionHandle) : AdminOnlineLoginOutcome()
-  data class NotAdminEmail(val email: String) : AdminOnlineLoginOutcome()
-  data class WrongPassword(val message: String) : AdminOnlineLoginOutcome()
+  data class NotAdminEmail(
+    val email: String,
+    val attempts: Int = 0,
+    val locked: Boolean = false,
+  ) : AdminOnlineLoginOutcome()
+  data class WrongPassword(
+    val message: String,
+    val attempts: Int = 0,
+    val locked: Boolean = false,
+  ) : AdminOnlineLoginOutcome()
+  data class DeviceLocked(
+    val message: String,
+    val attempts: Int = 5,
+  ) : AdminOnlineLoginOutcome()
   data class NetworkOrConfigError(val message: String) : AdminOnlineLoginOutcome()
 }
 

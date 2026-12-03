@@ -4,13 +4,14 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -37,13 +38,11 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.testTag
-import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import com.example.R
 import com.example.firebase.GlobalAppConfigRecord
 import com.example.firebase.VipFreePostRecord
 import com.example.firebase.VipKeyRecord
@@ -65,30 +64,27 @@ internal fun AdminOverviewTab(
   liveUserCount: Int,
   adminKeys: List<VipKeyRecord>,
   blockedCount: Int,
+  lockedCount: Int,
   globalConfig: GlobalAppConfigRecord,
-  onUpdateGlobalConfig: (
-    maintenanceMode: Boolean,
-    vipOnlyLaunch: Boolean,
-    terminalInputLocked: Boolean,
-    announcement: String,
-    forceUpdateUrl: String,
-  ) -> Unit,
+  onUpdateGlobalConfig: (GlobalAppConfigRecord) -> Unit,
 ) {
   val openCount = adminKeys.count { it.active && !it.isSlotsExhausted }
   val totalRedemptions = adminKeys.sumOf { it.effectiveUsedCount }
 
   var maintenance by remember(globalConfig.maintenanceMode) { mutableStateOf(globalConfig.maintenanceMode) }
+  var maintenanceMsg by remember(globalConfig.maintenanceMessage) { mutableStateOf(globalConfig.maintenanceMessage) }
   var vipOnly by remember(globalConfig.vipOnlyLaunch) { mutableStateOf(globalConfig.vipOnlyLaunch) }
   var inputLocked by remember(globalConfig.terminalInputLocked) { mutableStateOf(globalConfig.terminalInputLocked) }
   var announcement by remember(globalConfig.announcement) { mutableStateOf(globalConfig.announcement) }
+  var bannerAccent by remember(globalConfig.bannerAccent) { mutableStateOf(globalConfig.bannerAccent.ifBlank { "GOLD" }) }
   var forceUpdateUrl by remember(globalConfig.forceUpdateUrl) { mutableStateOf(globalConfig.forceUpdateUrl) }
+  var supportUrl by remember(globalConfig.supportUrl) { mutableStateOf(globalConfig.supportUrl) }
 
   Column(
     modifier = Modifier
-      .fillMaxWidth()
-      .heightIn(max = 450.dp)
+      .fillMaxSize()
       .verticalScroll(rememberScrollState()),
-    verticalArrangement = Arrangement.spacedBy(9.dp),
+    verticalArrangement = Arrangement.spacedBy(10.dp),
   ) {
     Row(
       modifier = Modifier.fillMaxWidth(),
@@ -97,7 +93,7 @@ internal fun AdminOverviewTab(
       MetricMiniCard("Online", liveUserCount.toString(), NeonEmerald, Modifier.weight(1f))
       MetricMiniCard("Open Keys", openCount.toString(), ElectricCyan, Modifier.weight(1f))
       MetricMiniCard("Uses", totalRedemptions.toString(), RoyalGold, Modifier.weight(1f))
-      MetricMiniCard("Blocked", blockedCount.toString(), SignalCrimson, Modifier.weight(1f))
+      MetricMiniCard("Blocked", (blockedCount + lockedCount).toString(), SignalCrimson, Modifier.weight(1f))
     }
 
     Surface(
@@ -107,8 +103,8 @@ internal fun AdminOverviewTab(
       modifier = Modifier.fillMaxWidth(),
     ) {
       Column(
-        modifier = Modifier.padding(12.dp),
-        verticalArrangement = Arrangement.spacedBy(8.dp),
+        modifier = Modifier.padding(14.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
       ) {
         Row(
           verticalAlignment = Alignment.CenterVertically,
@@ -121,7 +117,7 @@ internal fun AdminOverviewTab(
             modifier = Modifier.size(16.dp),
           )
           Text(
-            text = "Global Server Controls",
+            text = "Runtime Gates & Broadcast Controls",
             style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold),
             color = RoyalGold,
           )
@@ -136,9 +132,20 @@ internal fun AdminOverviewTab(
           activeThumb = Color.White,
         )
 
+        OutlinedTextField(
+          value = maintenanceMsg,
+          onValueChange = { maintenanceMsg = it.take(200) },
+          singleLine = true,
+          label = { Text("Custom Maintenance Notice (max 200 chars)", fontSize = 11.5.sp) },
+          placeholder = { Text("Server upgrade in progress. Please check back soon…", fontSize = 11.5.sp) },
+          textStyle = TextStyle(fontSize = 12.sp),
+          shape = RoundedCornerShape(12.dp),
+          modifier = Modifier.fillMaxWidth(),
+        )
+
         ControlSwitchRow(
           title = "VIP-Only Gate",
-          subtitle = "Require active VIP pass to start",
+          subtitle = "Require active VIP key to launch Python runtime",
           checked = vipOnly,
           onCheckedChange = { vipOnly = it },
           activeTrack = RoyalGold,
@@ -146,8 +153,8 @@ internal fun AdminOverviewTab(
         )
 
         ControlSwitchRow(
-          title = stringResource(R.string.admin_input_lock_title),
-          subtitle = stringResource(R.string.admin_input_lock_subtitle),
+          title = "Terminal Input Lock",
+          subtitle = "Disable command bar & quick inputs for non-admin users",
           checked = inputLocked,
           onCheckedChange = { inputLocked = it },
           activeTrack = SignalAmber,
@@ -159,18 +166,58 @@ internal fun AdminOverviewTab(
           onValueChange = { announcement = it.take(300) },
           singleLine = true,
           label = { Text("Live Announcement Banner", fontSize = 11.5.sp) },
-          placeholder = { Text("Optional notice shown to all users…", fontSize = 11.5.sp) },
+          placeholder = { Text("Optional marquee/banner shown to all users…", fontSize = 11.5.sp) },
           textStyle = TextStyle(fontSize = 12.sp),
           shape = RoundedCornerShape(12.dp),
           modifier = Modifier.fillMaxWidth(),
         )
 
+        Text(
+          text = "Banner Accent Color",
+          style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+          color = ElectricCyan,
+        )
+        Row(
+          modifier = Modifier
+            .fillMaxWidth()
+            .horizontalScroll(rememberScrollState()),
+          horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+          listOf("GOLD", "CYAN", "EMERALD", "CRIMSON").forEach { accentName ->
+            val selected = bannerAccent.equals(accentName, ignoreCase = true)
+            val color = when (accentName) {
+              "CYAN" -> ElectricCyan
+              "EMERALD" -> NeonEmerald
+              "CRIMSON" -> SignalCrimson
+              else -> RoyalGold
+            }
+            Surface(
+              onClick = { bannerAccent = accentName },
+              shape = RoundedCornerShape(999.dp),
+              color = if (selected) color else MaterialTheme.colorScheme.surface,
+              border = BorderStroke(1.dp, if (selected) color else color.copy(alpha = 0.4f)),
+              modifier = Modifier.height(34.dp),
+            ) {
+              Row(
+                modifier = Modifier.padding(horizontal = 12.dp),
+                verticalAlignment = Alignment.CenterVertically,
+              ) {
+                Text(
+                  text = accentName,
+                  style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                  color = if (selected) Color(0xFF060910) else color,
+                )
+              }
+            }
+          }
+        }
+
         OutlinedTextField(
           value = forceUpdateUrl,
           onValueChange = { forceUpdateUrl = it.take(500) },
           singleLine = true,
-          label = { Text(stringResource(R.string.admin_force_update_label), fontSize = 11.5.sp) },
-          placeholder = { Text(stringResource(R.string.admin_force_update_hint), fontSize = 11.5.sp) },
+          label = { Text("Force Update Link URL (Optional)", fontSize = 11.5.sp) },
+          placeholder = { Text("https://t.me/...", fontSize = 11.5.sp) },
           leadingIcon = {
             Icon(
               imageVector = AppIcons.RocketLaunch,
@@ -187,14 +234,41 @@ internal fun AdminOverviewTab(
             .testTag("admin_force_update_input"),
         )
 
+        OutlinedTextField(
+          value = supportUrl,
+          onValueChange = { supportUrl = it.take(500) },
+          singleLine = true,
+          label = { Text("Admin Support Contact URL (Optional)", fontSize = 11.5.sp) },
+          placeholder = { Text("https://t.me/...", fontSize = 11.5.sp) },
+          leadingIcon = {
+            Icon(
+              imageVector = AppIcons.HeadsetMic,
+              contentDescription = null,
+              tint = NeonEmerald,
+              modifier = Modifier.size(16.dp),
+            )
+          },
+          textStyle = TextStyle(fontFamily = JetBrainsMonoFamily, fontSize = 12.sp),
+          keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri),
+          shape = RoundedCornerShape(12.dp),
+          modifier = Modifier
+            .fillMaxWidth()
+            .testTag("admin_support_url_input"),
+        )
+
         Button(
           onClick = {
             onUpdateGlobalConfig(
-              maintenance,
-              vipOnly,
-              inputLocked,
-              announcement,
-              forceUpdateUrl,
+              globalConfig.copy(
+                maintenanceMode = maintenance,
+                maintenanceMessage = maintenanceMsg.trim().take(200),
+                vipOnlyLaunch = vipOnly,
+                terminalInputLocked = inputLocked,
+                announcement = announcement.trim().take(300),
+                bannerAccent = bannerAccent,
+                forceUpdateUrl = forceUpdateUrl.trim().take(500),
+                supportUrl = supportUrl.trim().take(500),
+              ),
             )
           },
           shape = RoundedCornerShape(999.dp),
@@ -211,6 +285,8 @@ internal fun AdminOverviewTab(
         }
       }
     }
+
+    Spacer(modifier = Modifier.height(12.dp))
   }
 }
 
@@ -228,8 +304,8 @@ private fun ControlSwitchRow(
     horizontalArrangement = Arrangement.SpaceBetween,
     verticalAlignment = Alignment.CenterVertically,
   ) {
-    Column(modifier = Modifier.weight(1f)) {
-      Text(title, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurface)
+    Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
+      Text(title, style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold), color = MaterialTheme.colorScheme.onSurface)
       Text(subtitle, style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp), color = MaterialTheme.colorScheme.onSurfaceVariant)
     }
     Switch(
@@ -254,19 +330,19 @@ private fun MetricMiniCard(
     modifier = modifier,
   ) {
     Column(
-      modifier = Modifier.padding(vertical = 8.dp, horizontal = 5.dp),
+      modifier = Modifier.padding(vertical = 10.dp, horizontal = 5.dp),
       horizontalAlignment = Alignment.CenterHorizontally,
     ) {
       Text(
         text = value,
         fontFamily = JetBrainsMonoFamily,
         fontWeight = FontWeight.ExtraBold,
-        fontSize = 16.sp,
+        fontSize = 17.sp,
         color = accent,
       )
       Text(
         text = title,
-        style = MaterialTheme.typography.labelSmall.copy(fontSize = 9.sp),
+        style = MaterialTheme.typography.labelSmall.copy(fontSize = 9.5.sp),
         color = MaterialTheme.colorScheme.onSurfaceVariant,
         maxLines = 1,
       )
@@ -286,10 +362,9 @@ internal fun AdminFreePostTab(
 
   Column(
     modifier = Modifier
-      .fillMaxWidth()
-      .heightIn(max = 450.dp)
+      .fillMaxSize()
       .verticalScroll(rememberScrollState()),
-    verticalArrangement = Arrangement.spacedBy(9.dp),
+    verticalArrangement = Arrangement.spacedBy(10.dp),
   ) {
     Surface(
       color = MaterialTheme.colorScheme.surfaceContainerLowest,
@@ -298,8 +373,8 @@ internal fun AdminFreePostTab(
       modifier = Modifier.fillMaxWidth(),
     ) {
       Column(
-        modifier = Modifier.padding(12.dp),
-        verticalArrangement = Arrangement.spacedBy(9.dp),
+        modifier = Modifier.padding(14.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
       ) {
         Row(
           modifier = Modifier.fillMaxWidth(),
@@ -307,7 +382,7 @@ internal fun AdminFreePostTab(
           verticalAlignment = Alignment.CenterVertically,
         ) {
           Text(
-            text = stringResource(R.string.admin_post_enable_toggle),
+            text = "Show 'vip key free' Banner in VIP Sheet",
             style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
             color = NeonEmerald,
             modifier = Modifier.weight(1f),
@@ -323,7 +398,7 @@ internal fun AdminFreePostTab(
           value = title,
           onValueChange = { title = it.take(100) },
           singleLine = true,
-          label = { Text(stringResource(R.string.admin_post_title_label), fontSize = 11.5.sp) },
+          label = { Text("Post Headline", fontSize = 11.5.sp) },
           textStyle = TextStyle(fontSize = 12.5.sp),
           shape = RoundedCornerShape(12.dp),
           modifier = Modifier
@@ -336,8 +411,8 @@ internal fun AdminFreePostTab(
           onValueChange = { content = it.take(1000) },
           minLines = 2,
           maxLines = 4,
-          label = { Text(stringResource(R.string.admin_post_content_label), fontSize = 11.5.sp) },
-          placeholder = { Text(stringResource(R.string.admin_post_content_hint), fontSize = 11.sp) },
+          label = { Text("Free Key / Announcement Text", fontSize = 11.5.sp) },
+          placeholder = { Text("Enter free VIP key or announcement visible to everyone inside VIP modal…", fontSize = 11.sp) },
           leadingIcon = {
             Icon(imageVector = AppIcons.Key, contentDescription = null, tint = RoyalGold, modifier = Modifier.size(18.dp))
           },
@@ -352,8 +427,8 @@ internal fun AdminFreePostTab(
           value = linkUrl,
           onValueChange = { linkUrl = it.take(500) },
           singleLine = true,
-          label = { Text(stringResource(R.string.admin_post_link_label), fontSize = 11.5.sp) },
-          placeholder = { Text(stringResource(R.string.admin_post_link_hint), fontSize = 11.5.sp) },
+          label = { Text("External Link URL (Optional · shows 'goo' button)", fontSize = 11.5.sp) },
+          placeholder = { Text("https://...", fontSize = 11.5.sp) },
           leadingIcon = {
             Icon(imageVector = AppIcons.Link, contentDescription = null, tint = ElectricCyan, modifier = Modifier.size(18.dp))
           },
@@ -389,7 +464,7 @@ internal fun AdminFreePostTab(
               .testTag("admin_post_publish_button"),
           ) {
             Text(
-              text = stringResource(R.string.admin_post_publish_button),
+              text = "Publish Free Post",
               style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.ExtraBold),
             )
           }
@@ -410,7 +485,7 @@ internal fun AdminFreePostTab(
             Icon(imageVector = AppIcons.VisibilityOff, contentDescription = null, modifier = Modifier.size(15.dp))
             Spacer(modifier = Modifier.width(4.dp))
             Text(
-              text = stringResource(R.string.admin_post_hide_button),
+              text = "Hide Post",
               style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
               maxLines = 1,
             )
@@ -433,5 +508,7 @@ internal fun AdminFreePostTab(
         onGooClick = {},
       )
     }
+
+    Spacer(modifier = Modifier.height(12.dp))
   }
 }

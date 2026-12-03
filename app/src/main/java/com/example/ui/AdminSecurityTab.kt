@@ -6,9 +6,9 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -38,7 +38,6 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.testTag
-import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
@@ -48,18 +47,19 @@ import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import com.example.R
 import com.example.firebase.VipAccessState
 import com.example.ui.theme.ElectricCyan
 import com.example.ui.theme.JetBrainsMonoFamily
 import com.example.ui.theme.NeonEmerald
 import com.example.ui.theme.OnRoyalGold
 import com.example.ui.theme.RoyalGold
+import com.example.ui.theme.SignalAmber
 import com.example.ui.theme.SignalCrimson
 
 @Composable
 internal fun AdminSecurityTab(
   vipState: VipAccessState,
+  lockedDevicesCount: Int,
   isPasswordChanging: Boolean,
   passwordChangeError: String?,
   passwordChangeSuccess: String?,
@@ -74,10 +74,9 @@ internal fun AdminSecurityTab(
 
   Column(
     modifier = Modifier
-      .fillMaxWidth()
-      .heightIn(max = 450.dp)
+      .fillMaxSize()
       .verticalScroll(rememberScrollState()),
-    verticalArrangement = Arrangement.spacedBy(10.dp),
+    verticalArrangement = Arrangement.spacedBy(12.dp),
   ) {
     Surface(
       color = MaterialTheme.colorScheme.surfaceContainerLowest,
@@ -86,8 +85,8 @@ internal fun AdminSecurityTab(
       modifier = Modifier.fillMaxWidth(),
     ) {
       Column(
-        modifier = Modifier.padding(12.dp),
-        verticalArrangement = Arrangement.spacedBy(7.dp),
+        modifier = Modifier.padding(14.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
       ) {
         SecurityStatusRow("Admin Email", vipState.adminEmail.ifBlank { "Verified" }, NeonEmerald)
         SecurityStatusRow(
@@ -98,6 +97,8 @@ internal fun AdminSecurityTab(
         SecurityStatusRow("Your Device", vipState.deviceName.ifBlank { "Android" }, RoyalGold)
         SecurityStatusRow("Local Password in APK", "NONE (0%)", NeonEmerald)
         SecurityStatusRow("Anti-Tamper Shield", "SHA-256 ACTIVE", NeonEmerald)
+        SecurityStatusRow("5-Attempt Auto-Lock", "ARMED (Permanent Block)", if (lockedDevicesCount > 0) SignalAmber else NeonEmerald)
+        SecurityStatusRow("Locked Intruder Devices", lockedDevicesCount.toString(), if (lockedDevicesCount > 0) SignalCrimson else NeonEmerald)
         SecurityStatusRow("Server Clock Skew", "${vipState.serverClockOffsetMs} ms", RoyalGold)
       }
     }
@@ -109,8 +110,8 @@ internal fun AdminSecurityTab(
       modifier = Modifier.fillMaxWidth(),
     ) {
       Column(
-        modifier = Modifier.padding(12.dp),
-        verticalArrangement = Arrangement.spacedBy(8.dp),
+        modifier = Modifier.padding(14.dp),
+        verticalArrangement = Arrangement.spacedBy(9.dp),
       ) {
         Row(
           verticalAlignment = Alignment.CenterVertically,
@@ -118,7 +119,7 @@ internal fun AdminSecurityTab(
         ) {
           Icon(imageVector = Icons.Default.Lock, contentDescription = null, tint = RoyalGold, modifier = Modifier.size(16.dp))
           Text(
-            text = stringResource(R.string.admin_password_section_title),
+            text = "Firebase Online Vault Password Rotation",
             style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold),
             color = RoyalGold,
           )
@@ -132,13 +133,13 @@ internal fun AdminSecurityTab(
           },
           singleLine = true,
           enabled = !isPasswordChanging,
-          label = { Text(stringResource(R.string.admin_password_current_label), fontSize = 11.5.sp) },
+          label = { Text("Current Password", fontSize = 11.5.sp) },
           visualTransformation = if (showPass) VisualTransformation.None else PasswordVisualTransformation(),
           trailingIcon = {
             IconButton(onClick = { showPass = !showPass }) {
               Icon(
                 imageVector = if (showPass) AppIcons.VisibilityOff else AppIcons.Visibility,
-                contentDescription = null,
+                contentDescription = "Toggle password visibility",
               )
             }
           },
@@ -158,7 +159,7 @@ internal fun AdminSecurityTab(
           },
           singleLine = true,
           enabled = !isPasswordChanging,
-          label = { Text(stringResource(R.string.admin_password_new_label), fontSize = 11.5.sp) },
+          label = { Text("New Password (6+ characters)", fontSize = 11.5.sp) },
           visualTransformation = if (showPass) VisualTransformation.None else PasswordVisualTransformation(),
           keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password, imeAction = ImeAction.Next),
           textStyle = TextStyle(fontFamily = JetBrainsMonoFamily, fontSize = 12.5.sp),
@@ -176,7 +177,7 @@ internal fun AdminSecurityTab(
           },
           singleLine = true,
           enabled = !isPasswordChanging,
-          label = { Text(stringResource(R.string.admin_password_confirm_label), fontSize = 11.5.sp) },
+          label = { Text("Confirm New Password", fontSize = 11.5.sp) },
           visualTransformation = if (showPass) VisualTransformation.None else PasswordVisualTransformation(),
           keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password, imeAction = ImeAction.Done),
           textStyle = TextStyle(fontFamily = JetBrainsMonoFamily, fontSize = 12.5.sp),
@@ -242,7 +243,7 @@ internal fun AdminSecurityTab(
             Spacer(modifier = Modifier.width(6.dp))
           }
           Text(
-            text = stringResource(R.string.admin_password_update_button),
+            text = "Update Password",
             style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold),
           )
         }
@@ -262,10 +263,12 @@ internal fun AdminSecurityTab(
       Icon(imageVector = AppIcons.Logout, contentDescription = null, modifier = Modifier.size(16.dp))
       Spacer(modifier = Modifier.width(6.dp))
       Text(
-        text = stringResource(R.string.admin_sign_out_button),
+        text = "Sign Out Admin",
         style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
       )
     }
+
+    Spacer(modifier = Modifier.height(12.dp))
   }
 }
 

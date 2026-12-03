@@ -161,10 +161,19 @@ object AnsiParser {
   }
 }
 
-class TerminalBuffer(private val maxLines: Int = 450) {
+class TerminalBuffer(private var maxLines: Int = 450) {
   private val lines = ArrayList<TerminalLine>(256)
   private var nextId = 1L
   private val currentLineBuilder = StringBuilder()
+
+  @Synchronized
+  fun setMaxLines(limit: Int) {
+    maxLines = limit.coerceIn(100, 2000)
+    if (lines.size > maxLines) {
+      val overflow = lines.size - maxLines
+      lines.subList(0, overflow).clear()
+    }
+  }
 
   @Synchronized
   fun clear() {
