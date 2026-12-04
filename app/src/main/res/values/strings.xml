@@ -134,4 +134,7 @@
     <string name="vip_sync_button">Sync Status</string>
     <string name="vip_unlock_celebration_title">VIP ENGINE UNLOCKED</string>
     <string name="vip_unlock_celebration_sub">Royal Cyber-Angel Power Activated</string>
+    <string name="crack_lock_badge">PERMANENT SECURITY LOCK</string>
+    <string name="crack_lock_title">এই ডিভাইসে অ্যাপ স্থায়ীভাবে ব্লক করা হয়েছে</string>
+    <string name="crack_lock_message">আপনার ফোনে আর এই অ্যাপ চলবে না! অ্যাপ ক্র্যাক, মডিফাই বা হ্যাক করার চেষ্টার কারণে আপনাকে সারা জীবনের জন্য ব্লক করে দেওয়া হলো।</string>
 </resources>

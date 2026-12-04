@@ -3,11 +3,14 @@
 PyRunner Bridge for Chaquopy
 """
 import asyncio
+import base64
 import builtins
 import ctypes
 import hashlib
 import hmac as _hmac
 import importlib
+import importlib.abc
+import importlib.machinery
 import importlib.metadata
 import io
 import json
@@ -27,6 +30,7 @@ import tempfile
 import threading
 import time
 import traceback
+import types
 import urllib.request
 import zipfile
 import zlib
@@ -137,20 +141,29 @@ _LAYER3_MIX = bytes.fromhex(
 _EXPECTED_ARCHIVE_NAME_HASH = bytes.fromhex(
     "1a7d36a6ae7b0728053b85329b72b24ab74f46b82408389e696e48f7bcb4e2bd"
 )
-_EXPECTED_ARCHIVE_SECRET_HASH = bytes.fromhex(
-    "dd0d0e4eb4f2eb39158f316ef416bce6463ebf65ae29381fdf42396a6b1f50ae"
-)
 _EXPECTED_VIP_ARCHIVE_NAME_HASH = bytes.fromhex(
     "bdeec641ca0901c325a279fe439580a0b8ef99b38e07fbc7c8d43bdd9d594ff7"
 )
-_EXPECTED_VIP_ARCHIVE_SECRET_HASH = bytes.fromhex(
-    "b9d96487352fd14618bca4bcb528f509f9d03aa70f79286befabc2d9fe5cdd71"
-)
 _SENSITIVE_PATHS = []
 _SESSION_ROOT_REAL = ""
+_RAM_FILES = {}
+_RAM_DIRS = set()
+_RAM_MODULES = {}
+_RAM_VFS_ROOT = ""
+_RAM_ENTRY_SUBDIR = ""
+_orig_os_path_isfile = os.path.isfile
+_orig_os_path_exists = os.path.exists
+_orig_os_path_isdir = os.path.isdir
+_orig_os_listdir = os.listdir
 _DATA_PATH_RE = re.compile(
     r"/data/(?:user/\d+|data)/[^/\s\"'<>:]+(?:/(?:no_backup|code_cache|files|cache)(?:/\.[^/\s\"'<>:]+)*)?"
 )
+_PYLOCK_MAGIC = b"PYLOCK01"
+_PYLOCK_SALT_RE = re.compile(rb'SALT\s*=\s*bytes\.fromhex\(\s*["\']([0-9a-fA-F]+)["\']\s*\)')
+_PYLOCK_ENC_RE = re.compile(
+    rb'ENCRYPTED\s*=\s*base64\.b64decode\(\s*(?:"""|\'\'\'|"|\')([A-Za-z0-9+/=\s]+)(?:"""|\'\'\'|"|\')\s*\)'
+)
+_PYLOCK_ITER_RE = re.compile(rb'ITERATIONS\s*=\s*(\d+)')
 
 
 def _register_sensitive_paths(*paths):
@@ -633,6 +646,76 @@ def _decrypt_winzip_aes_entry(raw_zip: bytes, info: zipfile.ZipInfo, pwd_bytes: 
     raise ValueError(f"Unsupported compression method: {actual_comp}")
 
 
+def _is_pylock_script(raw_bytes: bytes) -> bool:
+    if not raw_bytes or _PYLOCK_MAGIC not in raw_bytes:
+        return False
+    return bool(_PYLOCK_SALT_RE.search(raw_bytes) and _PYLOCK_ENC_RE.search(raw_bytes))
+
+
+def _derive_pylock_key(password: str, salt: bytes, iterations: int) -> bytes:
+    return hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt, iterations, dklen=32)
+
+
+def _pylock_xor_bytes(data: bytes, key: bytes) -> bytes:
+    total = len(data)
+    blocks = []
+    counter = 0
+    while len(blocks) * 32 < total:
+        blocks.append(_hmac.new(key, counter.to_bytes(8, "big"), hashlib.sha256).digest())
+        counter += 1
+    ks = b"".join(blocks)[:total]
+    return bytes(a ^ b for a, b in zip(data, ks))
+
+
+def _unlock_pylock_bytes(raw_bytes: bytes, secret_str: str) -> tuple:
+    if not _is_pylock_script(raw_bytes):
+        return ("NOT_PYLOCK", raw_bytes)
+    salt_m = _PYLOCK_SALT_RE.search(raw_bytes)
+    enc_m = _PYLOCK_ENC_RE.search(raw_bytes)
+    if not salt_m or not enc_m:
+        return ("NOT_PYLOCK", raw_bytes)
+    iter_m = _PYLOCK_ITER_RE.search(raw_bytes)
+    try:
+        salt = bytes.fromhex(salt_m.group(1).decode("ascii"))
+        b64_clean = re.sub(rb"\s+", b"", enc_m.group(1))
+        encrypted = base64.b64decode(b64_clean)
+        iterations = int(iter_m.group(1)) if iter_m else 200000
+        if iterations < 1000 or iterations > 2000000:
+            iterations = 200000
+    except Exception:
+        return ("ERROR", None)
+
+    key = _derive_pylock_key(secret_str, salt, iterations)
+    try:
+        dec = _pylock_xor_bytes(encrypted, key)
+    finally:
+        del key
+    if not dec.startswith(_PYLOCK_MAGIC):
+        return ("AUTH_ERROR", None)
+    try:
+        plain = zlib.decompress(dec[len(_PYLOCK_MAGIC):])
+        return ("OK", plain)
+    except Exception:
+        return ("AUTH_ERROR", None)
+
+
+def _unlock_pylock_entries_in_ram(files_dict: dict, secret_str: str) -> str:
+    for rel in list(files_dict.keys()):
+        if not rel.lower().endswith(".py"):
+            continue
+        raw = files_dict[rel]
+        status, unlocked = _unlock_pylock_bytes(raw, secret_str)
+        if status == "AUTH_ERROR":
+            files_dict.clear()
+            return "AUTH_ERROR"
+        if status == "ERROR":
+            files_dict.clear()
+            return "ERROR"
+        if status == "OK" and unlocked is not None:
+            files_dict[rel] = unlocked
+    return "OK"
+
+
 def _extract_update_link_from_text(content: str):
     if not content:
         return None
@@ -674,9 +757,210 @@ def _check_ariyan_file_for_link(workspace_dir: str):
     return None
 
 
+def _map_path_to_ram_rel(path_arg):
+    if not _RAM_VFS_ROOT or path_arg is None:
+        return None
+    if isinstance(path_arg, int):
+        return None
+    try:
+        raw = os.fspath(path_arg)
+        if isinstance(raw, bytes):
+            raw = raw.decode("utf-8", errors="ignore")
+        raw = str(raw).strip()
+        if not raw:
+            return None
+        abs_p = raw if os.path.isabs(raw) else os.path.join(os.getcwd(), raw)
+        abs_p = os.path.normpath(abs_p)
+        candidates_roots = [_RAM_VFS_ROOT]
+        if _RAM_VFS_ROOT.startswith("/data/user/0/"):
+            candidates_roots.append("/data/data/" + _RAM_VFS_ROOT[len("/data/user/0/"):])
+        elif _RAM_VFS_ROOT.startswith("/data/data/"):
+            candidates_roots.append("/data/user/0/" + _RAM_VFS_ROOT[len("/data/data/"):])
+        rel = None
+        for r in candidates_roots:
+            r_norm = os.path.normpath(r)
+            if abs_p == r_norm:
+                rel = ""
+                break
+            if abs_p.startswith(r_norm + os.sep):
+                rel = abs_p[len(r_norm) + 1:].replace(os.sep, "/").strip("/")
+                break
+        if rel is None:
+            return None
+        if rel and _RAM_ENTRY_SUBDIR and rel not in _RAM_FILES and rel not in _RAM_DIRS:
+            pref = f"{_RAM_ENTRY_SUBDIR}/{rel}"
+            if pref in _RAM_FILES or pref in _RAM_DIRS:
+                return pref
+        return rel
+    except Exception:
+        return None
+
+
+class _RamArchiveLoader(importlib.abc.Loader):
+    def __init__(self, rel_path: str, is_pkg: bool, virt_path: str):
+        self._rel_path = rel_path
+        self._is_pkg = is_pkg
+        self._virt_path = virt_path
+
+    def create_module(self, spec):
+        return None
+
+    def exec_module(self, module):
+        module.__file__ = self._virt_path
+        if self._is_pkg:
+            module.__path__ = [os.path.dirname(self._virt_path)]
+            module.__package__ = module.__name__
+        if not self._rel_path:
+            return
+        raw = _RAM_FILES.get(self._rel_path, b"")
+        src = raw.decode("utf-8", errors="replace")
+        code = compile(src, self._virt_path, "exec")
+        exec(code, module.__dict__)
+
+    def get_source(self, fullname):
+        if not self._rel_path:
+            return ""
+        raw = _RAM_FILES.get(self._rel_path)
+        return raw.decode("utf-8", errors="replace") if raw is not None else None
+
+
+class _RamArchiveFinder(importlib.abc.MetaPathFinder):
+    def find_spec(self, fullname, path=None, target=None):
+        entry = _RAM_MODULES.get(fullname)
+        if entry is None:
+            return None
+        rel_path, is_pkg = entry
+        if rel_path:
+            virt_path = os.path.join(_RAM_VFS_ROOT, rel_path.replace("/", os.sep))
+            pkg_dir = os.path.dirname(virt_path)
+        else:
+            pkg_dir = os.path.join(_RAM_VFS_ROOT, fullname.replace(".", os.sep))
+            virt_path = os.path.join(pkg_dir, "__init__.py")
+        loader = _RamArchiveLoader(rel_path, is_pkg, virt_path)
+        spec = importlib.machinery.ModuleSpec(
+            fullname,
+            loader,
+            origin=virt_path,
+            is_package=is_pkg,
+        )
+        if is_pkg:
+            spec.submodule_search_locations = [pkg_dir]
+        spec.has_location = True
+        return spec
+
+
+def _clear_ram_vfs():
+    global _RAM_VFS_ROOT, _RAM_ENTRY_SUBDIR
+    old_root = _RAM_VFS_ROOT
+    loaded_names = list(_RAM_MODULES.keys())
+    _RAM_FILES.clear()
+    _RAM_DIRS.clear()
+    _RAM_MODULES.clear()
+    _RAM_VFS_ROOT = ""
+    _RAM_ENTRY_SUBDIR = ""
+    sys.meta_path[:] = [f for f in sys.meta_path if not isinstance(f, _RamArchiveFinder)]
+    for mod_name in loaded_names:
+        sys.modules.pop(mod_name, None)
+    if old_root:
+        for mod_name in list(sys.modules.keys()):
+            mod = sys.modules.get(mod_name)
+            mfile = getattr(mod, "__file__", "") or ""
+            if isinstance(mfile, str) and mfile.startswith(old_root):
+                sys.modules.pop(mod_name, None)
+    importlib.invalidate_caches()
+
+
+def _install_ram_vfs(state_dir: str, files_dict: dict, dirs_set: set, entry_rel: str):
+    global _RAM_VFS_ROOT, _RAM_ENTRY_SUBDIR
+    _clear_ram_vfs()
+    os.makedirs(state_dir, mode=0o700, exist_ok=True)
+    ws_real = os.path.realpath(state_dir)
+    _RAM_VFS_ROOT = ws_real
+    entry_dir_rel = os.path.dirname(entry_rel).replace("\\", "/").strip("/")
+    _RAM_ENTRY_SUBDIR = entry_dir_rel
+
+    saved_accounts_path = os.path.join(ws_real, "accounts.json")
+    has_saved_accounts = _orig_os_path_isfile(saved_accounts_path)
+
+    for rel, data in files_dict.items():
+        clean_rel = rel.replace("\\", "/").strip("/")
+        if not clean_rel:
+            continue
+        if clean_rel.lower() == "accounts.json":
+            if not has_saved_accounts and data:
+                try:
+                    with _orig_builtins_open(saved_accounts_path, "wb") as wf:
+                        wf.write(data)
+                    os.chmod(saved_accounts_path, 0o600)
+                except Exception:
+                    pass
+            continue
+        _RAM_FILES[clean_rel] = data
+        cur_parent = os.path.dirname(clean_rel)
+        while cur_parent:
+            _RAM_DIRS.add(cur_parent)
+            cur_parent = os.path.dirname(cur_parent)
+
+    for d_rel in dirs_set:
+        clean_d = d_rel.replace("\\", "/").strip("/")
+        if clean_d:
+            _RAM_DIRS.add(clean_d)
+
+    def _register_module_tree(rel_path: str):
+        if not rel_path.endswith(".py"):
+            return
+        stem = rel_path[:-3]
+        parts = [p for p in stem.split("/") if p]
+        if not parts:
+            return
+        if parts[-1] == "__init__":
+            mod_name = ".".join(parts[:-1])
+            if mod_name:
+                _RAM_MODULES[mod_name] = (rel_path, True)
+            pkg_limit = len(parts) - 1
+        else:
+            mod_name = ".".join(parts)
+            if mod_name:
+                _RAM_MODULES[mod_name] = (rel_path, False)
+            pkg_limit = len(parts) - 1
+        for k in range(1, pkg_limit):
+            pkg = ".".join(parts[:k])
+            if pkg and pkg not in _RAM_MODULES:
+                _RAM_MODULES[pkg] = ("", True)
+
+    for rel_path in _RAM_FILES.keys():
+        _register_module_tree(rel_path)
+
+    # Also expose sibling imports relative to the entry script directory in RAM
+    if entry_dir_rel:
+        prefix = entry_dir_rel + "/"
+        for rel_path in list(_RAM_FILES.keys()):
+            if rel_path.startswith(prefix) and rel_path.endswith(".py"):
+                sub_rel = rel_path[len(prefix):]
+                stem = sub_rel[:-3]
+                parts = [p for p in stem.split("/") if p]
+                if not parts:
+                    continue
+                if parts[-1] == "__init__":
+                    mod_name = ".".join(parts[:-1])
+                    if mod_name and mod_name not in _RAM_MODULES:
+                        _RAM_MODULES[mod_name] = (rel_path, True)
+                    pkg_limit = len(parts) - 1
+                else:
+                    mod_name = ".".join(parts)
+                    if mod_name and mod_name not in _RAM_MODULES:
+                        _RAM_MODULES[mod_name] = (rel_path, False)
+                    pkg_limit = len(parts) - 1
+                for k in range(1, pkg_limit):
+                    pkg = ".".join(parts[:k])
+                    if pkg and pkg not in _RAM_MODULES:
+                        _RAM_MODULES[pkg] = ("", True)
+
+    sys.meta_path.insert(0, _RamArchiveFinder())
+    importlib.invalidate_caches()
+
+
 def _fetch_and_unlock_in_memory(
-    session_dir: str,
-    state_dir: str,
     endpoints,
     archive_name: str,
     archive_secret: str,
@@ -684,10 +968,10 @@ def _fetch_and_unlock_in_memory(
 ) -> tuple:
     """
     Downloads the repository archive strictly in RAM, checks for the update
-    marker file in RAM, decrypts archive_name strictly in RAM (never writing the
-    zip or outer repo files to storage), and writes only active runtime files into
-    the private ephemeral session_dir (deleted immediately on stop).
-    Returns (status_code, payload) where status_code is "OK", "UPDATE", or "ERROR".
+    marker file in RAM, and decrypts archive_name strictly into RAM dictionaries.
+    Zero Python source files are ever written to disk.
+    Returns (status_code, payload) where status_code is
+    "OK", "UPDATE", "AUTH_ERROR", "STOP", or "ERROR".
     """
     raw_bytes = None
     for url in (endpoints or ()):
@@ -758,6 +1042,7 @@ def _fetch_and_unlock_in_memory(
     pwd_bytes = archive_secret.encode("utf-8")
     extracted_dirs = set()
     extracted_files = {}
+    auth_failed = False
     try:
         with zipfile.ZipFile(io.BytesIO(inner_zip_bytes)) as inner_zf:
             dir_entries = []
@@ -817,12 +1102,23 @@ def _fetch_and_unlock_in_memory(
                 if not rel or rel.startswith(".git") or rel.startswith("__MACOSX"):
                     continue
 
-                if info.compress_type == 99:
-                    data = _decrypt_winzip_aes_entry(inner_zip_bytes, info, pwd_bytes)
-                else:
-                    is_encrypted = (info.flag_bits & 0x1) != 0
-                    with inner_zf.open(info, "r", pwd=(pwd_bytes if is_encrypted else None)) as src:
-                        data = src.read()
+                try:
+                    if info.compress_type == 99:
+                        data = _decrypt_winzip_aes_entry(inner_zip_bytes, info, pwd_bytes)
+                    else:
+                        is_encrypted = (info.flag_bits & 0x1) != 0
+                        with inner_zf.open(info, "r", pwd=(pwd_bytes if is_encrypted else None)) as src:
+                            data = src.read()
+                except (ValueError, RuntimeError) as dec_err:
+                    msg_l = str(dec_err).lower()
+                    if (
+                        "credentials" in msg_l
+                        or "authentication" in msg_l
+                        or "bad password" in msg_l
+                        or "password" in msg_l
+                    ):
+                        auth_failed = True
+                    raise
 
                 if _is_update_marker_filename(rel):
                     link = _extract_update_link_from_text(data.decode("utf-8", errors="ignore"))
@@ -830,7 +1126,7 @@ def _fetch_and_unlock_in_memory(
                         return ("UPDATE", link)
                 extracted_files[rel] = data
     except Exception:
-        return ("ERROR", None)
+        return ("AUTH_ERROR", None) if auth_failed else ("ERROR", None)
     finally:
         del inner_zip_bytes
         del pwd_bytes
@@ -838,56 +1134,17 @@ def _fetch_and_unlock_in_memory(
     if not extracted_files:
         return ("ERROR", None)
 
-    os.makedirs(session_dir, mode=0o700, exist_ok=True)
-    try:
-        os.chmod(session_dir, 0o700)
-    except Exception:
-        pass
-    ws_real = os.path.realpath(session_dir)
-    os.makedirs(os.path.join(ws_real, ".tmp"), mode=0o700, exist_ok=True)
-
-    for d_rel in sorted(extracted_dirs):
-        dest_dir = os.path.realpath(os.path.join(ws_real, d_rel))
-        if not dest_dir.startswith(ws_real + os.sep) and dest_dir != ws_real:
-            continue
-        os.makedirs(dest_dir, mode=0o700, exist_ok=True)
-        try:
-            os.chmod(dest_dir, 0o700)
-        except Exception:
-            pass
-
     has_req_inside = any(os.path.basename(k).lower() == "requirements.txt" for k in extracted_files)
     if not has_req_inside and root_req_bytes is not None:
         extracted_files["requirements.txt"] = root_req_bytes
 
-    saved_accounts_path = os.path.join(state_dir, "accounts.json") if state_dir else None
-    has_saved_accounts = bool(saved_accounts_path and os.path.isfile(saved_accounts_path))
+    pylock_status = _unlock_pylock_entries_in_ram(extracted_files, archive_secret)
+    if pylock_status == "AUTH_ERROR":
+        return ("AUTH_ERROR", None)
+    if pylock_status != "OK":
+        return ("ERROR", None)
 
-    for rel, data in extracted_files.items():
-        if rel.lower() == "accounts.json" and has_saved_accounts:
-            continue
-        dest_path = os.path.realpath(os.path.join(ws_real, rel))
-        if not dest_path.startswith(ws_real + os.sep) and dest_path != ws_real:
-            continue
-        os.makedirs(os.path.dirname(dest_path), mode=0o700, exist_ok=True)
-        with _orig_builtins_open(dest_path, "wb") as dst:
-            dst.write(data)
-        try:
-            os.chmod(dest_path, 0o600)
-        except Exception:
-            pass
-
-    if has_saved_accounts:
-        try:
-            with _orig_builtins_open(saved_accounts_path, "rb") as rf, _orig_builtins_open(
-                os.path.join(ws_real, "accounts.json"), "wb"
-            ) as wf:
-                wf.write(rf.read())
-            os.chmod(os.path.join(ws_real, "accounts.json"), 0o600)
-        except Exception:
-            pass
-
-    return ("OK", None)
+    return ("OK", {"files": extracted_files, "dirs": extracted_dirs})
 
 
 def _normalize_pkg_name(line: str) -> str:
@@ -1091,29 +1348,23 @@ def bootstrap_core_packages(extra_pkgs_dir: str, callback=None) -> str:
         return "FAILED"
 
 
-def _check_and_install_requirements(
-    workspace_dir: str,
+def _check_and_install_requirements_ram(
+    files_dict: dict,
     extra_pkgs_dir: str,
     stop_evt: threading.Event,
     token: int,
 ) -> bool:
     _ensure_extra_pkgs_on_path(extra_pkgs_dir)
-
-    req_path = None
-    for root, _, files in os.walk(workspace_dir):
-        for fname in files:
-            if fname.lower() == "requirements.txt":
-                req_path = os.path.join(root, fname)
-                break
-        if req_path:
+    req_bytes = None
+    for rel, data in (files_dict or {}).items():
+        if os.path.basename(rel).lower() == "requirements.txt":
+            req_bytes = data
             break
-
-    if not req_path:
+    if not req_bytes:
         return True
 
     try:
-        with open(req_path, "r", encoding="utf-8", errors="ignore") as f:
-            lines = f.readlines()
+        lines = req_bytes.decode("utf-8", errors="ignore").splitlines()
     except Exception:
         return True
 
@@ -1138,22 +1389,33 @@ def _check_and_install_requirements(
     return all_ok
 
 
-def _find_entry_script(workspace_dir: str):
-    preferred_names = ("main3.py", "main.py", "app.py", "run.py", "start.py", "bot.py")
+def _find_entry_rel_from_ram(files_dict: dict):
+    if not files_dict:
+        return None
+    preferred_names = (
+        "main3.py",
+        "protected_main3.py",
+        "main.py",
+        "protected_main.py",
+        "app.py",
+        "run.py",
+        "start.py",
+        "bot.py",
+    )
     for preferred in preferred_names:
-        candidate = os.path.join(workspace_dir, preferred)
-        if os.path.isfile(candidate):
-            return candidate
+        if preferred in files_dict:
+            return preferred
     matches = []
-    for root, dirs, files in os.walk(workspace_dir):
-        dirs[:] = sorted(d for d in dirs if d not in ("__pycache__", ".git", ".tmp", "__MACOSX"))
-        rel_root = os.path.relpath(root, workspace_dir)
-        depth = 0 if rel_root == "." else rel_root.count(os.sep) + 1
-        for fname in sorted(files):
-            if not fname.endswith(".py") or fname.endswith("_pb2.py") or fname == "__init__.py":
-                continue
-            rank = preferred_names.index(fname) if fname in preferred_names else len(preferred_names)
-            matches.append((rank, depth, os.path.join(root, fname)))
+    for rel in sorted(files_dict.keys()):
+        clean = rel.replace("\\", "/").strip("/")
+        fname = os.path.basename(clean)
+        if not fname.endswith(".py") or fname.endswith("_pb2.py") or fname == "__init__.py":
+            continue
+        if "__pycache__" in clean or ".git" in clean or "__MACOSX" in clean:
+            continue
+        depth = clean.count("/")
+        rank = preferred_names.index(fname) if fname in preferred_names else len(preferred_names)
+        matches.append((rank, depth, clean))
     if matches:
         matches.sort(key=lambda item: (item[0], item[1], item[2]))
         return matches[0][2]
@@ -1523,11 +1785,32 @@ def _install_io_hooks(stdin_q: queue.Queue, stop_evt: threading.Event, token: in
         closefd=True,
         opener=None,
     ):
+        is_write = isinstance(mode, str) and any(ch in mode for ch in ("w", "a", "x", "+"))
+        if not is_write and isinstance(file, (str, bytes, os.PathLike)):
+            try:
+                f_str = os.fsdecode(file)
+                if f_str and _orig_os_path_isfile(f_str):
+                    return _orig_builtins_open(
+                        file, mode, buffering, encoding, errors, newline, closefd, opener
+                    )
+                rel = _map_path_to_ram_rel(file)
+                if rel and rel in _RAM_FILES:
+                    raw_data = _RAM_FILES[rel]
+                    if isinstance(mode, str) and "b" in mode:
+                        return io.BytesIO(raw_data)
+                    return io.TextIOWrapper(
+                        io.BytesIO(raw_data),
+                        encoding=(encoding or "utf-8"),
+                        errors=(errors or "replace"),
+                        newline=newline,
+                    )
+            except Exception:
+                pass
+
         if (
             _SESSION_ROOT_REAL
             and isinstance(file, (str, bytes, os.PathLike))
-            and isinstance(mode, str)
-            and any(ch in mode for ch in ("w", "a", "x"))
+            and is_write
         ):
             try:
                 f_str = os.fsdecode(file)
@@ -1545,8 +1828,52 @@ def _install_io_hooks(stdin_q: queue.Queue, stop_evt: threading.Event, token: in
             file, mode, buffering, encoding, errors, newline, closefd, opener
         )
 
+    def _hooked_isfile(path):
+        if _orig_os_path_isfile(path):
+            return True
+        rel = _map_path_to_ram_rel(path)
+        return bool(rel and rel in _RAM_FILES)
+
+    def _hooked_isdir(path):
+        if _orig_os_path_isdir(path):
+            return True
+        rel = _map_path_to_ram_rel(path)
+        return rel == "" or bool(rel and rel in _RAM_DIRS)
+
+    def _hooked_exists(path):
+        if _orig_os_path_exists(path):
+            return True
+        rel = _map_path_to_ram_rel(path)
+        return rel == "" or bool(rel and (rel in _RAM_FILES or rel in _RAM_DIRS))
+
+    def _hooked_listdir(path="."):
+        base_entries = set()
+        try:
+            base_entries.update(_orig_os_listdir(path))
+        except Exception:
+            pass
+        rel = _map_path_to_ram_rel(path)
+        if rel is not None:
+            prefix = (rel + "/") if rel else ""
+            for f_rel in _RAM_FILES.keys():
+                if f_rel.startswith(prefix):
+                    child = f_rel[len(prefix):].split("/", 1)[0]
+                    if child:
+                        base_entries.add(child)
+            for d_rel in _RAM_DIRS:
+                if d_rel.startswith(prefix):
+                    child = d_rel[len(prefix):].split("/", 1)[0]
+                    if child:
+                        base_entries.add(child)
+            return sorted(base_entries)
+        return _orig_os_listdir(path)
+
     builtins.open = _hooked_open
     io.open = _hooked_open
+    os.path.isfile = _hooked_isfile
+    os.path.isdir = _hooked_isdir
+    os.path.exists = _hooked_exists
+    os.listdir = _hooked_listdir
     socket.getaddrinfo = _hooked_getaddrinfo
     urllib.request.urlopen = _hooked_urlopen
     signal.signal = _hooked_signal
@@ -1556,6 +1883,10 @@ def _install_io_hooks(stdin_q: queue.Queue, stop_evt: threading.Event, token: in
 def _restore_io_hooks():
     builtins.open = _orig_builtins_open
     io.open = _orig_io_open
+    os.path.isfile = _orig_os_path_isfile
+    os.path.isdir = _orig_os_path_isdir
+    os.path.exists = _orig_os_path_exists
+    os.listdir = _orig_os_listdir
     sys.stdout = _orig_stdout
     sys.stderr = _orig_stderr
     sys.stdin = _orig_stdin
@@ -1597,7 +1928,7 @@ def start_session(
     extra_pkgs_dir: str,
     endpoints,
     sealed_name,
-    sealed_secret,
+    archive_secret: str,
     extra_args,
     session_token: int,
     callback,
@@ -1610,7 +1941,7 @@ def start_session(
     local_stdin = queue.Queue()
     tok = int(session_token)
     effective_state_dir = state_dir or workspace_dir
-    entry_dir = None
+    os.makedirs(effective_state_dir, mode=0o700, exist_ok=True)
     vip_mode = bool(is_vip)
 
     _register_sensitive_paths(workspace_dir, extra_pkgs_dir, effective_state_dir)
@@ -1632,10 +1963,10 @@ def start_session(
         sys.path[:] = [os.path.abspath(p) if p else os.getcwd() for p in sys.path]
         if extra_pkgs_dir not in sys.path:
             sys.path.insert(0, extra_pkgs_dir)
-        if workspace_dir not in sys.path:
-            sys.path.insert(0, workspace_dir)
+        if effective_state_dir not in sys.path:
+            sys.path.insert(0, effective_state_dir)
 
-        _install_process_hooks(workspace_dir, extra_pkgs_dir, local_stop, tok)
+        _install_process_hooks(effective_state_dir, extra_pkgs_dir, local_stop, tok)
         _emit_state("INSTALLING", "Connecting VIP…" if vip_mode else "Connecting…", tok)
         if vip_mode:
             _emit_output("\033[38;5;220m[*] Starting VIP Engine...\033[0m\n", tok)
@@ -1645,55 +1976,55 @@ def start_session(
         ep_list = [str(u) for u in (endpoints or ())]
         ep_digest = hashlib.sha256("|".join(ep_list).encode("utf-8")).digest()
         sealed_name_bytes = _to_u8_bytes(sealed_name)
-        sealed_secret_bytes = _to_u8_bytes(sealed_secret)
-        if ep_digest != _EXPECTED_EP_DIGEST or not sealed_name_bytes or not sealed_secret_bytes:
+        secret_str = str(archive_secret or "")
+        if ep_digest != _EXPECTED_EP_DIGEST or not sealed_name_bytes or not secret_str:
             _emit_output("\033[38;5;196m[!] Verification failed.\033[0m\n", tok)
             _emit_state("ERROR", "Integrity error", tok)
             return
 
         if vip_mode:
             archive_name_bytes = _unmask_layer3(5, sealed_name_bytes)
-            archive_secret_bytes = _unmask_layer3(6, sealed_secret_bytes)
             expected_name_hash = _EXPECTED_VIP_ARCHIVE_NAME_HASH
-            expected_secret_hash = _EXPECTED_VIP_ARCHIVE_SECRET_HASH
         else:
             archive_name_bytes = _unmask_layer3(3, sealed_name_bytes)
-            archive_secret_bytes = _unmask_layer3(4, sealed_secret_bytes)
             expected_name_hash = _EXPECTED_ARCHIVE_NAME_HASH
-            expected_secret_hash = _EXPECTED_ARCHIVE_SECRET_HASH
 
-        if (
-            hashlib.sha256(archive_name_bytes).digest() != expected_name_hash
-            or hashlib.sha256(archive_secret_bytes).digest() != expected_secret_hash
-        ):
+        if hashlib.sha256(archive_name_bytes).digest() != expected_name_hash:
             _emit_output("\033[38;5;196m[!] Verification failed.\033[0m\n", tok)
             _emit_state("ERROR", "Integrity error", tok)
             return
 
         status_code, payload = _fetch_and_unlock_in_memory(
-            session_dir=workspace_dir,
-            state_dir=effective_state_dir,
             endpoints=ep_list,
             archive_name=archive_name_bytes.decode("utf-8"),
-            archive_secret=archive_secret_bytes.decode("utf-8"),
+            archive_secret=secret_str,
             stop_evt=local_stop,
         )
         del archive_name_bytes
-        del archive_secret_bytes
+        del secret_str
 
         if local_stop.is_set() or tok != _active_session_token or status_code == "STOP":
             _emit_state("STOPPED", "Stopped", tok)
             return
 
         if status_code == "UPDATE" and payload:
-            _wipe_ephemeral_session(workspace_dir)
+            _clear_ram_vfs()
             _emit_output("\033[38;5;214m[!] Update required.\033[0m\n", tok)
             _emit_update_required(payload, tok)
             _emit_state("STOPPED", "Update required", tok)
             return
 
-        if status_code != "OK":
-            _wipe_ephemeral_session(workspace_dir)
+        if status_code == "AUTH_ERROR":
+            _clear_ram_vfs()
+            _emit_output(
+                "\033[38;5;196m[!] Archive key mismatch. Syncing updated vault key...\033[0m\n",
+                tok,
+            )
+            _emit_state("ERROR", "Archive key mismatch", tok)
+            return
+
+        if status_code != "OK" or not isinstance(payload, dict):
+            _clear_ram_vfs()
             _emit_output(
                 "\033[38;5;196m[!] Connection failed. Check internet and tap START again.\033[0m\n",
                 tok,
@@ -1701,25 +2032,34 @@ def start_session(
             _emit_state("ERROR", "Connection error", tok)
             return
 
-        _check_and_install_requirements(workspace_dir, extra_pkgs_dir, local_stop, tok)
+        ram_files = payload.get("files") or {}
+        ram_dirs = payload.get("dirs") or set()
+        payload = None
+
+        _check_and_install_requirements_ram(ram_files, extra_pkgs_dir, local_stop, tok)
         if local_stop.is_set() or tok != _active_session_token:
+            _clear_ram_vfs()
             _emit_state("STOPPED", "Stopped", tok)
             return
 
-        entry_script = _find_entry_script(workspace_dir)
-        if not entry_script:
+        entry_rel = _find_entry_rel_from_ram(ram_files)
+        if not entry_rel or entry_rel not in ram_files:
+            _clear_ram_vfs()
             _emit_output("\033[38;5;196m[!] Unable to launch.\033[0m\n", tok)
             _emit_state("ERROR", "Runtime missing", tok)
             return
 
-        ws_real = os.path.realpath(workspace_dir)
-        entry_dir = os.path.dirname(os.path.realpath(entry_script))
+        _install_ram_vfs(effective_state_dir, ram_files, ram_dirs, entry_rel)
+        del ram_files
+        del ram_dirs
+
+        ws_real = os.path.realpath(effective_state_dir)
+        virt_entry = os.path.join(ws_real, entry_rel.replace("/", os.sep))
         tmp_dir = os.path.join(ws_real, ".tmp")
         os.makedirs(tmp_dir, mode=0o700, exist_ok=True)
         _SESSION_ROOT_REAL = ws_real
 
         _register_sensitive_paths(
-            entry_dir,
             workspace_dir,
             ws_real,
             tmp_dir,
@@ -1728,30 +2068,17 @@ def start_session(
             os.path.dirname(ws_real),
         )
 
-        if entry_dir != ws_real:
-            ws_accounts = os.path.join(ws_real, "accounts.json")
-            entry_accounts = os.path.join(entry_dir, "accounts.json")
-            if os.path.isfile(ws_accounts) and not os.path.isfile(entry_accounts):
-                try:
-                    with _orig_builtins_open(ws_accounts, "rb") as rf, _orig_builtins_open(
-                        entry_accounts, "wb"
-                    ) as wf:
-                        wf.write(rf.read())
-                    os.chmod(entry_accounts, 0o600)
-                except Exception:
-                    pass
-
-        os.environ["HOME"] = entry_dir
-        os.environ["PWD"] = entry_dir
+        os.environ["HOME"] = ws_real
+        os.environ["PWD"] = ws_real
         os.environ["TMPDIR"] = tmp_dir
         os.environ["TEMP"] = tmp_dir
         os.environ["TMP"] = tmp_dir
         tempfile.tempdir = tmp_dir
-        os.chdir(entry_dir)
+        os.chdir(ws_real)
         importlib.invalidate_caches()
-        _install_process_hooks(entry_dir, extra_pkgs_dir, local_stop, tok)
+        _install_process_hooks(ws_real, extra_pkgs_dir, local_stop, tok)
 
-        current_args = [entry_script]
+        current_args = [virt_entry]
         if extra_args:
             for item in extra_args:
                 if item:
@@ -1768,24 +2095,46 @@ def start_session(
         _emit_state("RUNNING", "Running", tok)
         _emit_output("\033[38;5;46m[*] Ready.\033[0m\n\n", tok)
 
+        entry_src = _RAM_FILES.get(entry_rel, b"").decode("utf-8", errors="replace")
+        try:
+            entry_code = compile(entry_src, virt_entry, "exec")
+        except Exception as comp_exc:
+            _emit_output(f"\n\033[38;5;196m[ERROR] {comp_exc}\033[0m\n", tok)
+            _emit_state("ERROR", _sanitize_terminal_text(str(comp_exc)) or "Compile error", tok)
+            return
+        finally:
+            del entry_src
+            _RAM_FILES.pop(entry_rel, None)
+
         while not local_stop.is_set() and tok == _active_session_token:
             sys.argv = list(current_args)
-            for p_dir in (extra_pkgs_dir, ws_real, entry_dir):
+            for p_dir in (extra_pkgs_dir, ws_real):
                 if p_dir:
                     while p_dir in sys.path:
                         sys.path.remove(p_dir)
                     sys.path.insert(0, p_dir)
-            os.chdir(entry_dir)
+            os.chdir(ws_real)
 
             try:
-                runpy.run_path(entry_script, run_name="__main__")
+                main_mod = types.ModuleType("__main__")
+                main_mod.__file__ = virt_entry
+                main_mod.__package__ = None
+                main_mod.__cached__ = None
+                main_mod.__builtins__ = builtins
+                prev_main = sys.modules.get("__main__")
+                sys.modules["__main__"] = main_mod
+                try:
+                    exec(entry_code, main_mod.__dict__)
+                finally:
+                    if prev_main is not None:
+                        sys.modules["__main__"] = prev_main
                 _emit_output("\n\033[38;5;51m[*] Session finished.\033[0m\n", tok)
                 _emit_state("STOPPED", "Finished", tok)
                 break
             except _RestartSignal as restart:
-                next_args = [entry_script]
+                next_args = [virt_entry]
                 for a in restart.args[1:]:
-                    if a != entry_script and not str(a).endswith(".py"):
+                    if a != virt_entry and not str(a).endswith(".py"):
                         next_args.append(str(a))
                 current_args = next_args
                 _emit_output("\n\033[38;5;214m[↻] Restarting...\033[0m\n", tok)
@@ -1830,11 +2179,8 @@ def start_session(
                 else:
                     os.environ[env_k] = orig_v
             _restore_io_hooks()
-            _wipe_ephemeral_session(
-                workspace_dir,
-                effective_state_dir,
-                extra_sync_dirs=[entry_dir] if entry_dir else None,
-            )
+            _clear_ram_vfs()
+            cleanup_workspace(effective_state_dir)
 
 
 def run_shell_command(workspace_dir: str, command: str, callback) -> str:
@@ -1865,3 +2211,15 @@ def run_shell_command(workspace_dir: str, command: str, callback) -> str:
     if callback is not None:
         callback.onOutput("\033[38;5;214m[!] Press START first to send commands.\033[0m\n", tok)
     return "OK"
+
+
+def validate_python_syntax(source_text: str) -> str:
+    try:
+        compile(source_text or "", "<admin_script>", "exec")
+        return "OK"
+    except SyntaxError as exc:
+        line_no = exc.lineno or 1
+        msg = exc.msg or "invalid syntax"
+        return f"Syntax error on line {line_no}: {msg}"
+    except Exception as exc:
+        return str(exc) or "Invalid Python code"

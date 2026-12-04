@@ -4,8 +4,14 @@ import android.app.Activity
 import android.app.Application
 import android.content.ClipData
 import android.content.ClipboardManager
+import android.content.ContentValues
 import android.content.Context
+import android.net.Uri
+import android.os.Build
+import android.os.Environment
 import android.os.SystemClock
+import android.provider.MediaStore
+import android.provider.OpenableColumns
 import android.provider.Settings
 import androidx.credentials.CredentialManager
 import androidx.lifecycle.ViewModel
@@ -15,6 +21,7 @@ import com.example.R
 import com.example.firebase.AdminLockoutRecord
 import com.example.firebase.AdminLockoutStatus
 import com.example.firebase.AdminOnlineLoginOutcome
+import com.example.firebase.AdminVaultSecretsStatus
 import com.example.firebase.AppUserRecord
 import com.example.firebase.BlockedDeviceRecord
 import com.example.firebase.GlobalAppConfigRecord
@@ -31,9 +38,11 @@ import com.example.firebase.onGoogleAdminLoginClicked
 import com.example.firebase.signOutFromFirebase
 import com.example.python.IntegrityGuard
 import com.example.python.PackageInstallStatus
+import com.example.python.PyLockCipher
 import com.example.python.PythonRuntimeManager
 import com.example.python.RunnerStatus
 import com.example.python.TerminalLine
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -43,6 +52,26 @@ import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+
+enum class PyLockPasswordMode {
+  FREE_VAULT,
+  VIP_VAULT,
+  CUSTOM,
+}
+
+data class PyLockToolState(
+  val sourceFileName: String = "",
+  val sourceContent: String = "",
+  val sourceBytes: Int = 0,
+  val syntaxValid: Boolean = false,
+  val syntaxMessage: String = "",
+  val encryptedCode: String = "",
+  val outputFileName: String = "",
+  val isProcessing: Boolean = false,
+  val error: String? = null,
+  val success: String? = null,
+)
 
 data class PyRunnerUiState(
   val runnerStatus: RunnerStatus = RunnerStatus.IDLE,
@@ -85,6 +114,13 @@ data class PyRunnerUiState(
   val isAdminPasswordChanging: Boolean = false,
   val adminPasswordChangeError: String? = null,
   val adminPasswordChangeSuccess: String? = null,
+  val vaultSecretsStatus: AdminVaultSecretsStatus = AdminVaultSecretsStatus(),
+  val isVaultSecretsSaving: Boolean = false,
+  val vaultSecretsError: String? = null,
+  val vaultSecretsSuccess: String? = null,
+  val currentSigningCertSha256: String = "",
+  val permanentLockReason: String? = null,
+  val pyLockToolState: PyLockToolState = PyLockToolState(),
 ) {
   val isRunningOrInstalling: Boolean
     get() = runnerStatus == RunnerStatus.RUNNING || runnerStatus == RunnerStatus.INSTALLING
@@ -97,6 +133,7 @@ class PyRunnerViewModel(
 
   private val deviceShieldId: String = repo.computeDeviceShieldId(app)
   private val deviceName: String = repo.computeReadableDeviceName()
+  private val currentSigningCertSha256: String = IntegrityGuard.getSigningCertSha256(app)
 
   private val commandInputFlow = MutableStateFlow("")
   private val elapsedSecondsFlow = MutableStateFlow(0L)
@@ -135,6 +172,11 @@ class PyRunnerViewModel(
   private val isAdminPasswordChangingFlow = MutableStateFlow(false)
   private val adminPasswordChangeErrorFlow = MutableStateFlow<String?>(null)
   private val adminPasswordChangeSuccessFlow = MutableStateFlow<String?>(null)
+  private val vaultSecretsStatusFlow = MutableStateFlow(AdminVaultSecretsStatus())
+  private val isVaultSecretsSavingFlow = MutableStateFlow(false)
+  private val vaultSecretsErrorFlow = MutableStateFlow<String?>(null)
+  private val vaultSecretsSuccessFlow = MutableStateFlow<String?>(null)
+  private val pyLockToolFlow = MutableStateFlow(PyLockToolState())
 
   private val baseRunnerFlow = combine(
     PythonRuntimeManager.runnerStatus,
@@ -236,6 +278,20 @@ class PyRunnerViewModel(
     )
   }
 
+  private val vaultSecretsUiFlow = combine(
+    vaultSecretsStatusFlow,
+    isVaultSecretsSavingFlow,
+    vaultSecretsErrorFlow,
+    vaultSecretsSuccessFlow,
+  ) { status, isSaving, err, success ->
+    VaultSecretsUiSnapshot(
+      status = status,
+      isSaving = isSaving,
+      error = err,
+      success = success,
+    )
+  }
+
   private val firebaseMetaFlow = combine(
     vipPortalUiFlow,
     adminKeysFlow,
@@ -243,6 +299,7 @@ class PyRunnerViewModel(
     adminConfigSnapshotFlow,
     authUiFlow,
     adminUsersDirSnapshotFlow,
+    vaultSecretsUiFlow,
   ) { values ->
     @Suppress("UNCHECKED_CAST")
     val usersPair = values[5] as Pair<List<AppUserRecord>, Long>
@@ -254,6 +311,7 @@ class PyRunnerViewModel(
       authUi = values[4] as AdminAuthUiSnapshot,
       adminUsers = usersPair.first,
       usersLastSyncedMs = usersPair.second,
+      vaultUi = values[6] as VaultSecretsUiSnapshot,
     )
   }
 
@@ -268,6 +326,8 @@ class PyRunnerViewModel(
       PythonRuntimeManager.updateTelegramUrl,
       firebaseMetaFlow,
       dismissedServerUpdateUrlFlow,
+      IntegrityGuard.permanentLockReason,
+      pyLockToolFlow,
     ) { values ->
       val base = values[0] as BaseRunnerSnapshot
       val pkg = values[1] as PackageBootstrapSnapshot
@@ -278,6 +338,8 @@ class PyRunnerViewModel(
       val localUpdateUrl = values[6] as String?
       val meta = values[7] as FirebaseMetaSnapshot
       val dismissedServerUrl = values[8] as String?
+      val permLockReason = values[9] as String?
+      val pyLockState = values[10] as PyLockToolState
       val cfg = meta.configSnapshot.globalConfig
       val serverUpdateUrl = cfg.forceUpdateUrl
         .takeIf {
@@ -327,6 +389,13 @@ class PyRunnerViewModel(
         isAdminPasswordChanging = meta.configSnapshot.isAdminPasswordChanging,
         adminPasswordChangeError = meta.configSnapshot.adminPasswordChangeError,
         adminPasswordChangeSuccess = meta.configSnapshot.adminPasswordChangeSuccess,
+        vaultSecretsStatus = meta.vaultUi.status,
+        isVaultSecretsSaving = meta.vaultUi.isSaving,
+        vaultSecretsError = meta.vaultUi.error,
+        vaultSecretsSuccess = meta.vaultUi.success,
+        currentSigningCertSha256 = currentSigningCertSha256,
+        permanentLockReason = permLockReason,
+        pyLockToolState = pyLockState,
       )
     }.stateIn(
       scope = viewModelScope,
@@ -337,17 +406,21 @@ class PyRunnerViewModel(
         vipFreePost = repo.loadCachedVipFreePost(),
         globalConfig = repo.loadCachedGlobalConfig(),
         adminLockoutStatus = repo.getLocalAdminLockoutStatus(),
+        currentSigningCertSha256 = currentSigningCertSha256,
+        permanentLockReason = IntegrityGuard.permanentLockReason.value,
       ),
     )
 
   init {
-    IntegrityGuard.verifyOrExit(app)
+    val integrityOk = IntegrityGuard.verifyOrExit(app)
     PythonRuntimeManager.setTerminalMaxLines(globalConfigFlow.value.maxTerminalLines)
     val initialLocalVip = repo.loadCurrentLocalVipAccess(deviceShieldId, deviceName)
     applyVerifiedVipState(initialLocalVip)
-    PythonRuntimeManager.bootstrapRuntimePackagesIfNeeded(app)
-    startElapsedAndVipCountdownTicker()
-    refreshInitialStartupState()
+    if (integrityOk) {
+      PythonRuntimeManager.bootstrapRuntimePackagesIfNeeded(app)
+      startElapsedAndVipCountdownTicker()
+      refreshInitialStartupState()
+    }
   }
 
   fun retryPackageBootstrap() {
@@ -419,6 +492,7 @@ class PyRunnerViewModel(
   }
 
   fun onAppForegrounded() {
+    if (!IntegrityGuard.verifyOrExit(app)) return
     val nowMs = System.currentTimeMillis()
     if (nowMs - lastForegroundSyncMs < LocalVipVaultStore.CONFIG_TTL_MS) return
     lastForegroundSyncMs = nowMs
@@ -490,8 +564,9 @@ class PyRunnerViewModel(
             0L
           }
           val effectiveNow = maxOf(wallEstimate, monotonicEstimate)
+          val maxRemSec = LocalVipVaultStore.MAX_VIP_HOURS * 3600L + 120L
           val rem = ((curVip.expiresAtServerMs - effectiveNow) / 1000L).coerceAtLeast(0L)
-          if (rem <= 0L) {
+          if (rem <= 0L || rem > maxRemSec) {
             revokeLocalVipState()
           } else if (rem != curVip.remainingSeconds) {
             vipStateFlow.update { it.copy(remainingSeconds = rem) }
@@ -584,6 +659,9 @@ class PyRunnerViewModel(
     adminKeysFlow.value = emptyList()
     adminBlockedDevicesFlow.value = emptyList()
     adminLockoutsFlow.value = emptyList()
+    vaultSecretsStatusFlow.value = AdminVaultSecretsStatus()
+    vaultSecretsErrorFlow.value = null
+    vaultSecretsSuccessFlow.value = null
   }
 
   fun refreshAdminDashboardData(showNotice: Boolean = false) {
@@ -621,6 +699,10 @@ class PyRunnerViewModel(
           if (showNotice) {
             adminNoticeFlow.value = err.localizedMessage ?: "Failed to sync Admin data."
           }
+        }
+
+        repo.loadAdminRuntimeVaultSecrets().onSuccess { vaultStatus ->
+          vaultSecretsStatusFlow.value = vaultStatus
         }
       } finally {
         isAdminSyncingFlow.value = false
@@ -976,6 +1058,316 @@ class PyRunnerViewModel(
     adminPasswordChangeSuccessFlow.value = null
   }
 
+  fun saveAdminVaultPasswords(freePassword: String, vipPassword: String) {
+    if (!IntegrityGuard.verifyOrExit(app)) return
+    if (!vipStateFlow.value.isAdmin) return
+    vaultSecretsErrorFlow.value = null
+    vaultSecretsSuccessFlow.value = null
+    val cleanFree = freePassword.trim()
+    val cleanVip = vipPassword.trim()
+    if (cleanFree.isEmpty() || cleanVip.isEmpty()) {
+      vaultSecretsErrorFlow.value = "Both File 1 (Free) and File 2 (VIP) archive passwords are required."
+      return
+    }
+    if (isVaultSecretsSavingFlow.value) return
+    isVaultSecretsSavingFlow.value = true
+
+    viewModelScope.launch {
+      val result = repo.saveAdminRuntimeVaultPasswords(
+        freePassword = cleanFree,
+        vipPassword = cleanVip,
+        currentConfig = globalConfigFlow.value,
+      )
+      isVaultSecretsSavingFlow.value = false
+      result.onSuccess { status ->
+        vaultSecretsStatusFlow.value = status
+        globalConfigFlow.value = repo.loadCachedGlobalConfig()
+        vaultSecretsSuccessFlow.value =
+          "Vault passwords synced (Free v${status.freeVaultVersion} · VIP v${status.vipVaultVersion})."
+        adminNoticeFlow.value =
+          "GitHub archive passwords rotated & synced to Firebase Vault."
+      }.onFailure { err ->
+        vaultSecretsErrorFlow.value =
+          err.localizedMessage ?: "Failed to save runtime archive passwords."
+      }
+    }
+  }
+
+  fun clearAdminVaultSecretMessages() {
+    vaultSecretsErrorFlow.value = null
+    vaultSecretsSuccessFlow.value = null
+  }
+
+  fun onScriptUriPickedForPyLock(uri: Uri) {
+    pyLockToolFlow.update {
+      it.copy(
+        isProcessing = true,
+        syntaxMessage = "Uploading .py file…",
+        encryptedCode = "",
+        outputFileName = "",
+        error = null,
+        success = null,
+      )
+    }
+    viewModelScope.launch {
+      val readRes = withContext(Dispatchers.IO) {
+        runCatching {
+          var displayName = "main3.py"
+          app.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cursor ->
+            if (cursor.moveToFirst()) {
+              val idx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+              if (idx >= 0) {
+                displayName = cursor.getString(idx).orEmpty().ifBlank { displayName }
+              }
+            }
+          }
+          val bytes = app.contentResolver.openInputStream(uri)?.use { stream ->
+            stream.readBytes()
+          } ?: ByteArray(0)
+          require(bytes.size <= 2_000_000) { "Script file is too large (max 2 MB)." }
+          val text = String(bytes, Charsets.UTF_8).removePrefix("\uFEFF")
+          displayName to text
+        }
+      }
+      readRes.onSuccess { (name, content) ->
+        onScriptPickedForPyLock(name, content)
+      }.onFailure { err ->
+        pyLockToolFlow.update {
+          it.copy(
+            isProcessing = false,
+            error = err.localizedMessage ?: "Could not upload selected .py file.",
+          )
+        }
+      }
+    }
+  }
+
+  fun onScriptPickedForPyLock(rawFileName: String, rawContent: String) {
+    val cleanName = rawFileName.trim().ifBlank { "main3.py" }
+    val normalizedName = if (cleanName.endsWith(".py", ignoreCase = true)) cleanName else "$cleanName.py"
+    val cleanContent = rawContent.removePrefix("\uFEFF")
+    if (cleanContent.isBlank()) {
+      pyLockToolFlow.value = PyLockToolState(
+        sourceFileName = normalizedName,
+        error = "Selected Python file is empty.",
+      )
+      return
+    }
+    if (cleanContent.length > 2_000_000) {
+      pyLockToolFlow.value = PyLockToolState(
+        sourceFileName = normalizedName,
+        error = "Script file is too large (max 2 MB).",
+      )
+      return
+    }
+    pyLockToolFlow.update {
+      it.copy(
+        sourceFileName = normalizedName,
+        sourceContent = cleanContent,
+        sourceBytes = cleanContent.toByteArray(Charsets.UTF_8).size,
+        syntaxValid = false,
+        syntaxMessage = "Checking Python syntax…",
+        encryptedCode = "",
+        outputFileName = "",
+        isProcessing = true,
+        error = null,
+        success = null,
+      )
+    }
+    viewModelScope.launch {
+      val checkRes = withContext(Dispatchers.Default) {
+        PythonRuntimeManager.validatePythonSyntax(app, cleanContent)
+      }
+      val isOk = checkRes == "OK"
+      pyLockToolFlow.update {
+        it.copy(
+          isProcessing = false,
+          syntaxValid = isOk,
+          syntaxMessage = if (isOk) "Python syntax valid" else checkRes,
+          error = if (isOk) null else checkRes,
+        )
+      }
+    }
+  }
+
+  fun downloadLockedPyScriptToDownloads(onNeedSafFallback: (fileName: String) -> Unit) {
+    val cur = pyLockToolFlow.value
+    if (cur.encryptedCode.isEmpty()) return
+    val fileName = cur.outputFileName.ifBlank { "protected_main3.py" }
+    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
+      onNeedSafFallback(fileName)
+      return
+    }
+    pyLockToolFlow.update { it.copy(isProcessing = true, error = null) }
+    viewModelScope.launch {
+      val res = withContext(Dispatchers.IO) {
+        runCatching {
+          val resolver = app.contentResolver
+          val uniqueName = fileName
+          val values = ContentValues().apply {
+            put(MediaStore.Downloads.DISPLAY_NAME, uniqueName)
+            put(MediaStore.Downloads.MIME_TYPE, "text/x-python")
+            put(
+              MediaStore.Downloads.RELATIVE_PATH,
+              "${Environment.DIRECTORY_DOWNLOADS}/ARIYAN_LOCKED",
+            )
+            put(MediaStore.Downloads.IS_PENDING, 1)
+          }
+          val itemUri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+            ?: error("MediaStore insert returned null")
+          try {
+            resolver.openOutputStream(itemUri)?.use { out ->
+              out.write(cur.encryptedCode.toByteArray(Charsets.UTF_8))
+              out.flush()
+            } ?: error("Cannot open Downloads output stream")
+            val readyValues = ContentValues().apply {
+              put(MediaStore.Downloads.IS_PENDING, 0)
+            }
+            resolver.update(itemUri, readyValues, null, null)
+          } catch (writeErr: Throwable) {
+            runCatching { resolver.delete(itemUri, null, null) }
+            throw writeErr
+          }
+          uniqueName
+        }
+      }
+      res.onSuccess { savedName ->
+        pyLockToolFlow.update {
+          it.copy(
+            isProcessing = false,
+            error = null,
+            success = "Downloaded directly to Downloads/ARIYAN_LOCKED/$savedName — ready to upload!",
+          )
+        }
+        adminNoticeFlow.value = "Downloaded $savedName to Downloads/ARIYAN_LOCKED/"
+      }.onFailure {
+        pyLockToolFlow.update { it.copy(isProcessing = false) }
+        onNeedSafFallback(fileName)
+      }
+    }
+  }
+
+  fun encryptSelectedScriptWithPyLock(
+    mode: PyLockPasswordMode,
+    customPassword: String,
+    keepExactName: Boolean,
+  ) {
+    if (!IntegrityGuard.verifyOrExit(app)) return
+    if (!vipStateFlow.value.isAdmin) return
+    val current = pyLockToolFlow.value
+    if (current.sourceContent.isBlank()) {
+      pyLockToolFlow.update { it.copy(error = "Please select a .py file first.") }
+      return
+    }
+    if (!current.syntaxValid) {
+      pyLockToolFlow.update { it.copy(error = current.syntaxMessage.ifBlank { "Fix Python syntax error first." }) }
+      return
+    }
+    val password = when (mode) {
+      PyLockPasswordMode.FREE_VAULT -> vaultSecretsStatusFlow.value.freePassword.trim()
+      PyLockPasswordMode.VIP_VAULT -> vaultSecretsStatusFlow.value.vipPassword.trim()
+      PyLockPasswordMode.CUSTOM -> customPassword.trim()
+    }
+    if (password.length < 4) {
+      val hint = when (mode) {
+        PyLockPasswordMode.FREE_VAULT -> "File 1 (Free) Vault password is not set (or under 4 chars). Save it above first."
+        PyLockPasswordMode.VIP_VAULT -> "File 2 (VIP) Vault password is not set (or under 4 chars). Save it above first."
+        PyLockPasswordMode.CUSTOM -> "Password must be at least 4 characters long."
+      }
+      pyLockToolFlow.update { it.copy(error = hint, success = null) }
+      return
+    }
+    if (current.isProcessing) return
+    pyLockToolFlow.update { it.copy(isProcessing = true, error = null, success = null) }
+
+    val baseName = current.sourceFileName.ifBlank { "main3.py" }
+    val outName = if (keepExactName || baseName.startsWith("protected_", ignoreCase = true)) {
+      baseName
+    } else {
+      "protected_$baseName"
+    }
+
+    viewModelScope.launch {
+      val result = withContext(Dispatchers.Default) {
+        runCatching {
+          val protectedScript = PyLockCipher.encryptToLoaderScript(
+            sourceText = current.sourceContent,
+            password = password,
+          )
+          val roundTrip = PyLockCipher.tryUnlockLoader(protectedScript, password)
+          check(roundTrip == current.sourceContent) {
+            "Self-verification failed after encryption."
+          }
+          protectedScript
+        }
+      }
+      result.onSuccess { protectedCode ->
+        pyLockToolFlow.update {
+          it.copy(
+            isProcessing = false,
+            encryptedCode = protectedCode,
+            outputFileName = outName,
+            error = null,
+            success = "Locked '$outName' (PYLOCK01 · 200k PBKDF2-SHA256). Pack inside an unencrypted .zip for GitHub!",
+          )
+        }
+        adminNoticeFlow.value = "Script locked as $outName and verified!"
+      }.onFailure { err ->
+        pyLockToolFlow.update {
+          it.copy(
+            isProcessing = false,
+            error = err.localizedMessage ?: "Failed to encrypt script.",
+            success = null,
+          )
+        }
+      }
+    }
+  }
+
+  fun clearPyLockMessages() {
+    pyLockToolFlow.update { it.copy(error = null, success = null) }
+  }
+
+  fun clearPyLockTool() {
+    pyLockToolFlow.value = PyLockToolState()
+  }
+
+  fun pinCurrentApkSignature() {
+    if (!IntegrityGuard.verifyOrExit(app)) return
+    if (!vipStateFlow.value.isAdmin) return
+    val sha = currentSigningCertSha256.trim().lowercase()
+    if (sha.length != 64) {
+      adminNoticeFlow.value = "Cannot lock signature: invalid signing certificate fingerprint."
+      return
+    }
+    adminNoticeFlow.value = null
+    viewModelScope.launch {
+      val existing = globalConfigFlow.value.pinnedCertHashes
+      val merged = listOf(existing, sha)
+        .filter { it.isNotBlank() }
+        .joinToString(",")
+      repo.updatePinnedCertHashes(merged, globalConfigFlow.value).onSuccess { updated ->
+        globalConfigFlow.value = updated
+        adminNoticeFlow.value = "APK signature lock enabled (${sha.take(12).uppercase()}...)."
+      }.onFailure { err ->
+        adminNoticeFlow.value = err.localizedMessage ?: "Failed to pin APK signature."
+      }
+    }
+  }
+
+  fun clearPinnedApkSignatures() {
+    if (!vipStateFlow.value.isAdmin) return
+    adminNoticeFlow.value = null
+    viewModelScope.launch {
+      repo.updatePinnedCertHashes("", globalConfigFlow.value).onSuccess { updated ->
+        globalConfigFlow.value = updated
+        adminNoticeFlow.value = "APK signature lock disabled (open mode for dev/testing builds)."
+      }.onFailure { err ->
+        adminNoticeFlow.value = err.localizedMessage ?: "Failed to clear pinned signatures."
+      }
+    }
+  }
+
   fun dismissAuthCancelledDialog() {
     showAuthCancelledDialogFlow.value = false
   }
@@ -1002,6 +1394,7 @@ class PyRunnerViewModel(
     showAdminDialogFlow.value = false
     adminNoticeFlow.value = null
     clearAdminPasswordChangeMessages()
+    clearAdminVaultSecretMessages()
   }
 
   fun signOutAdmin(credentialManager: CredentialManager) {
@@ -1432,6 +1825,13 @@ class PyRunnerViewModel(
     val adminLockoutStatus: AdminLockoutStatus,
   )
 
+  private data class VaultSecretsUiSnapshot(
+    val status: AdminVaultSecretsStatus,
+    val isSaving: Boolean,
+    val error: String?,
+    val success: String?,
+  )
+
   private data class FirebaseMetaSnapshot(
     val vipPortal: VipPortalUiSnapshot,
     val adminKeys: List<VipKeyRecord>,
@@ -1440,5 +1840,6 @@ class PyRunnerViewModel(
     val authUi: AdminAuthUiSnapshot,
     val adminUsers: List<AppUserRecord>,
     val usersLastSyncedMs: Long,
+    val vaultUi: VaultSecretsUiSnapshot,
   )
 }

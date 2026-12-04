@@ -2,11 +2,10 @@ package com.example.firebase
 
 import android.content.Context
 import android.os.SystemClock
+import com.example.python.HardwareCryptoVault
+import com.example.python.IntegrityGuard
 import com.google.firebase.Timestamp
-import java.security.MessageDigest
 import java.util.Date
-import javax.crypto.Mac
-import javax.crypto.spec.SecretKeySpec
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -28,22 +27,33 @@ class LocalVipVaultStore(context: Context) {
   @Volatile
   private var lastWallTouchMs: Long = 0L
 
-  private fun hmacHex(deviceId: String, message: String): String {
-    val keyMaterial = MessageDigest.getInstance("SHA-256")
-      .digest("ARIYAN_V4_GRANT|${appContext.packageName}|$deviceId".toByteArray(Charsets.UTF_8))
-    val mac = Mac.getInstance("HmacSHA256")
-    mac.init(SecretKeySpec(keyMaterial, "HmacSHA256"))
-    return mac.doFinal(message.toByteArray(Charsets.UTF_8))
-      .joinToString("") { "%02x".format(it) }
+  init {
+    purgeLegacyPlaintextVipPrefs()
+    purgeDeviceArchivePasswordCaches()
   }
 
-  private fun constantTimeEquals(a: String, b: String): Boolean {
-    if (a.length != b.length || a.isEmpty()) return false
-    var diff = 0
-    for (i in a.indices) {
-      diff = diff or (a[i].code xor b[i].code)
+  private fun purgeLegacyPlaintextVipPrefs() {
+    val hasLegacy = prefs.contains("grant_key") ||
+      prefs.contains("grant_expires_ms") ||
+      prefs.contains("grant_sig")
+    if (hasLegacy) {
+      prefs.edit()
+        .remove("grant_key")
+        .remove("grant_redeemed_ms")
+        .remove("grant_expires_ms")
+        .remove("grant_duration_hours")
+        .remove("grant_offset_ms")
+        .remove("grant_anchor_server_ms")
+        .remove("grant_anchor_elapsed_ms")
+        .remove("grant_last_wall_ms")
+        .remove("grant_sig")
+        .apply()
     }
-    return diff == 0
+  }
+
+  private fun vaultAad(deviceId: String, slotName: String): String {
+    val certSha = IntegrityGuard.getSigningCertSha256(appContext)
+    return "${appContext.packageName}|$slotName|$certSha|$deviceId"
   }
 
   fun saveVipGrant(
@@ -56,29 +66,41 @@ class LocalVipVaultStore(context: Context) {
     anchorServerMs: Long,
     anchorElapsedMs: Long,
   ): SignedVipGrant {
+    val safeHours = durationHours.coerceIn(1L, MAX_VIP_HOURS)
+    val maxAllowedSpanMs = safeHours * 3_600_000L + 60_000L
+    val clampedExpiresAtMs = if (expiresAtMs > redeemedAtMs + maxAllowedSpanMs) {
+      redeemedAtMs + safeHours * 3_600_000L
+    } else {
+      expiresAtMs
+    }
     val nowWall = System.currentTimeMillis()
-    val payload = "$deviceId|$keyId|$redeemedAtMs|$expiresAtMs|$durationHours"
-    val sig = hmacHex(deviceId, payload)
-    val totalSec = durationHours.coerceIn(1L, 8760L) * 3600L
+    val totalSec = safeHours * 3600L
 
-    prefs.edit()
-      .putString(K_VIP_KEY, keyId)
-      .putLong(K_VIP_REDEEMED_MS, redeemedAtMs)
-      .putLong(K_VIP_EXPIRES_MS, expiresAtMs)
-      .putLong(K_VIP_HOURS, durationHours)
-      .putLong(K_VIP_OFFSET_MS, serverClockOffsetMs)
-      .putLong(K_VIP_ANCHOR_SERVER_MS, anchorServerMs)
-      .putLong(K_VIP_ANCHOR_ELAPSED_MS, anchorElapsedMs)
-      .putLong(K_VIP_LAST_WALL_MS, nowWall)
-      .putString(K_VIP_SIG, sig)
-      .apply()
+    val json = JSONObject().apply {
+      put("deviceId", deviceId)
+      put("keyId", keyId)
+      put("redeemedAtMs", redeemedAtMs)
+      put("expiresAtMs", clampedExpiresAtMs)
+      put("durationHours", safeHours)
+      put("offsetMs", serverClockOffsetMs)
+      put("anchorServerMs", anchorServerMs)
+      put("anchorElapsedMs", anchorElapsedMs)
+      put("lastWallMs", nowWall)
+    }.toString()
+
+    HardwareCryptoVault.writeSealedBytes(
+      context = appContext,
+      slotFileName = SLOT_VIP_GRANT,
+      aadString = vaultAad(deviceId, SLOT_VIP_GRANT),
+      plainBytes = json.toByteArray(Charsets.UTF_8),
+    )
     lastWallTouchMs = nowWall
 
     return SignedVipGrant(
       keyId = keyId,
       redeemedAtMs = redeemedAtMs,
-      expiresAtMs = expiresAtMs,
-      durationHours = durationHours,
+      expiresAtMs = clampedExpiresAtMs,
+      durationHours = safeHours,
       totalDurationSeconds = totalSec,
       serverClockOffsetMs = serverClockOffsetMs,
       anchorServerMs = anchorServerMs,
@@ -87,77 +109,105 @@ class LocalVipVaultStore(context: Context) {
   }
 
   fun loadValidVipGrant(deviceId: String): SignedVipGrant? {
-    val keyId = prefs.getString(K_VIP_KEY, "").orEmpty()
-    val redeemedAtMs = prefs.getLong(K_VIP_REDEEMED_MS, 0L)
-    val expiresAtMs = prefs.getLong(K_VIP_EXPIRES_MS, 0L)
-    val durationHours = prefs.getLong(K_VIP_HOURS, 0L)
-    val sig = prefs.getString(K_VIP_SIG, "").orEmpty()
-    if (keyId.isBlank() || redeemedAtMs <= 0L || expiresAtMs <= 0L || durationHours <= 0L) {
-      return null
-    }
-    val expectedSig = hmacHex(deviceId, "$deviceId|$keyId|$redeemedAtMs|$expiresAtMs|$durationHours")
-    if (!constantTimeEquals(sig, expectedSig)) {
+    purgeLegacyPlaintextVipPrefs()
+    val rawBytes = HardwareCryptoVault.readSealedBytes(
+      context = appContext,
+      slotFileName = SLOT_VIP_GRANT,
+      aadString = vaultAad(deviceId, SLOT_VIP_GRANT),
+    ) ?: return null
+
+    return try {
+      val jsonStr = String(rawBytes, Charsets.UTF_8)
+      rawBytes.fill(0)
+      val obj = JSONObject(jsonStr)
+      val storedDeviceId = obj.optString("deviceId", "")
+      val keyId = obj.optString("keyId", "")
+      val redeemedAtMs = obj.optLong("redeemedAtMs", 0L)
+      val expiresAtMs = obj.optLong("expiresAtMs", 0L)
+      val durationHours = obj.optLong("durationHours", 0L)
+      val storedWallMs = obj.optLong("lastWallMs", 0L)
+      val savedOffset = obj.optLong("offsetMs", 0L)
+      val savedAnchorServer = obj.optLong("anchorServerMs", 0L)
+      val savedAnchorElapsed = obj.optLong("anchorElapsedMs", 0L)
+
+      if (
+        storedDeviceId != deviceId ||
+        keyId.isBlank() ||
+        redeemedAtMs <= 0L ||
+        expiresAtMs <= redeemedAtMs ||
+        durationHours !in 1L..MAX_VIP_HOURS
+      ) {
+        clearVipGrant()
+        return null
+      }
+
+      val maxSpanMs = MAX_VIP_HOURS * 3_600_000L + 60_000L
+      val grantedSpanMs = durationHours * 3_600_000L + 60_000L
+      if ((expiresAtMs - redeemedAtMs) > maxSpanMs || (expiresAtMs - redeemedAtMs) > grantedSpanMs) {
+        clearVipGrant()
+        return null
+      }
+
+      val nowWall = System.currentTimeMillis()
+      if (storedWallMs > 0L && nowWall + CLOCK_ROLLBACK_TOLERANCE_MS < storedWallMs) {
+        clearVipGrant()
+        return null
+      }
+
+      val currentElapsed = SystemClock.elapsedRealtime()
+      val wallEstimate = nowWall + savedOffset
+      val monotonicEstimate = if (
+        savedAnchorServer > 0L &&
+        savedAnchorElapsed > 0L &&
+        currentElapsed >= savedAnchorElapsed
+      ) {
+        savedAnchorServer + (currentElapsed - savedAnchorElapsed)
+      } else {
+        0L
+      }
+      val effectiveNow = maxOf(wallEstimate, monotonicEstimate)
+      val remainingMs = expiresAtMs - effectiveNow
+      if (remainingMs <= 0L || remainingMs > maxSpanMs) {
+        clearVipGrant()
+        return null
+      }
+
+      if (nowWall - lastWallTouchMs > 60_000L && nowWall > storedWallMs) {
+        lastWallTouchMs = nowWall
+        obj.put("lastWallMs", nowWall)
+        HardwareCryptoVault.writeSealedBytes(
+          context = appContext,
+          slotFileName = SLOT_VIP_GRANT,
+          aadString = vaultAad(deviceId, SLOT_VIP_GRANT),
+          plainBytes = obj.toString().toByteArray(Charsets.UTF_8),
+        )
+      }
+
+      SignedVipGrant(
+        keyId = keyId,
+        redeemedAtMs = redeemedAtMs,
+        expiresAtMs = expiresAtMs,
+        durationHours = durationHours,
+        totalDurationSeconds = durationHours * 3600L,
+        serverClockOffsetMs = savedOffset,
+        anchorServerMs = if (savedAnchorServer > 0L && currentElapsed >= savedAnchorElapsed) savedAnchorServer else effectiveNow,
+        anchorElapsedMs = if (savedAnchorServer > 0L && currentElapsed >= savedAnchorElapsed) savedAnchorElapsed else currentElapsed,
+      )
+    } catch (_: Throwable) {
       clearVipGrant()
-      return null
+      null
     }
-
-    val storedWallMs = prefs.getLong(K_VIP_LAST_WALL_MS, 0L)
-    val nowWall = System.currentTimeMillis()
-    // Detect aggressive backward clock manipulation across restarts
-    if (storedWallMs > 0L && nowWall + CLOCK_ROLLBACK_TOLERANCE_MS < storedWallMs) {
-      clearVipGrant()
-      return null
-    }
-    if (nowWall - lastWallTouchMs > 30_000L && nowWall > storedWallMs) {
-      prefs.edit().putLong(K_VIP_LAST_WALL_MS, nowWall).apply()
-      lastWallTouchMs = nowWall
-    }
-
-    val savedOffset = prefs.getLong(K_VIP_OFFSET_MS, 0L)
-    val savedAnchorServer = prefs.getLong(K_VIP_ANCHOR_SERVER_MS, 0L)
-    val savedAnchorElapsed = prefs.getLong(K_VIP_ANCHOR_ELAPSED_MS, 0L)
-    val currentElapsed = SystemClock.elapsedRealtime()
-
-    val wallEstimate = nowWall + savedOffset
-    val monotonicEstimate = if (
-      savedAnchorServer > 0L &&
-      savedAnchorElapsed > 0L &&
-      currentElapsed >= savedAnchorElapsed
-    ) {
-      savedAnchorServer + (currentElapsed - savedAnchorElapsed)
-    } else {
-      0L
-    }
-    val effectiveNow = maxOf(wallEstimate, monotonicEstimate)
-    if (effectiveNow >= expiresAtMs) {
-      clearVipGrant()
-      return null
-    }
-
-    return SignedVipGrant(
-      keyId = keyId,
-      redeemedAtMs = redeemedAtMs,
-      expiresAtMs = expiresAtMs,
-      durationHours = durationHours,
-      totalDurationSeconds = durationHours.coerceIn(1L, 8760L) * 3600L,
-      serverClockOffsetMs = savedOffset,
-      anchorServerMs = if (savedAnchorServer > 0L && currentElapsed >= savedAnchorElapsed) savedAnchorServer else effectiveNow,
-      anchorElapsedMs = if (savedAnchorServer > 0L && currentElapsed >= savedAnchorElapsed) savedAnchorElapsed else currentElapsed,
-    )
   }
 
   fun clearVipGrant() {
-    prefs.edit()
-      .remove(K_VIP_KEY)
-      .remove(K_VIP_REDEEMED_MS)
-      .remove(K_VIP_EXPIRES_MS)
-      .remove(K_VIP_HOURS)
-      .remove(K_VIP_OFFSET_MS)
-      .remove(K_VIP_ANCHOR_SERVER_MS)
-      .remove(K_VIP_ANCHOR_ELAPSED_MS)
-      .remove(K_VIP_LAST_WALL_MS)
-      .remove(K_VIP_SIG)
-      .apply()
+    purgeLegacyPlaintextVipPrefs()
+    HardwareCryptoVault.deleteSlot(appContext, SLOT_VIP_GRANT)
+    purgeDeviceArchivePasswordCaches()
+  }
+
+  fun purgeDeviceArchivePasswordCaches() {
+    HardwareCryptoVault.deleteSlot(appContext, SLOT_FREE_ARCHIVE_SECRET)
+    HardwareCryptoVault.deleteSlot(appContext, SLOT_VIP_ARCHIVE_SECRET)
   }
 
   fun saveGlobalConfig(config: GlobalAppConfigRecord) {
@@ -197,6 +247,9 @@ class LocalVipVaultStore(context: Context) {
       put("autoScrollTerminal", config.autoScrollTerminal)
       put("autoClearOnRestart", config.autoClearOnRestart)
       put("compactHeaderMode", config.compactHeaderMode)
+      put("freeVaultVersion", config.freeVaultVersion)
+      put("vipVaultVersion", config.vipVaultVersion)
+      put("pinnedCertHashes", config.pinnedCertHashes)
     }
     prefs.edit()
       .putString(K_CONFIG_JSON, obj.toString())
@@ -244,6 +297,9 @@ class LocalVipVaultStore(context: Context) {
         autoScrollTerminal = obj.optBoolean("autoScrollTerminal", true),
         autoClearOnRestart = obj.optBoolean("autoClearOnRestart", false),
         compactHeaderMode = obj.optBoolean("compactHeaderMode", false),
+        freeVaultVersion = obj.optLong("freeVaultVersion", 0L).coerceAtLeast(0L),
+        vipVaultVersion = obj.optLong("vipVaultVersion", 0L).coerceAtLeast(0L),
+        pinnedCertHashes = obj.optString("pinnedCertHashes", ""),
       )
     } catch (_: Exception) {
       GlobalAppConfigRecord()
@@ -383,16 +439,12 @@ class LocalVipVaultStore(context: Context) {
   }
 
   companion object {
+    const val MAX_VIP_HOURS = 8760L
+
     private const val PREFS_NAME = "vip_grant_v4_prefs"
-    private const val K_VIP_KEY = "grant_key"
-    private const val K_VIP_REDEEMED_MS = "grant_redeemed_ms"
-    private const val K_VIP_EXPIRES_MS = "grant_expires_ms"
-    private const val K_VIP_HOURS = "grant_duration_hours"
-    private const val K_VIP_OFFSET_MS = "grant_offset_ms"
-    private const val K_VIP_ANCHOR_SERVER_MS = "grant_anchor_server_ms"
-    private const val K_VIP_ANCHOR_ELAPSED_MS = "grant_anchor_elapsed_ms"
-    private const val K_VIP_LAST_WALL_MS = "grant_last_wall_ms"
-    private const val K_VIP_SIG = "grant_sig"
+    private const val SLOT_VIP_GRANT = "g_s4.bin"
+    private const val SLOT_FREE_ARCHIVE_SECRET = "f_s4.bin"
+    private const val SLOT_VIP_ARCHIVE_SECRET = "v_s4.bin"
 
     private const val K_CONFIG_JSON = "cached_config_json"
     private const val K_CONFIG_FETCHED_MS = "cached_config_ms"
@@ -408,11 +460,11 @@ class LocalVipVaultStore(context: Context) {
     private const val K_USERS_DIR_JSON = "cached_users_dir_json"
     private const val K_USERS_DIR_FETCHED_MS = "cached_users_dir_ms"
 
-    const val CONFIG_TTL_MS = 90_000L
-    const val POST_TTL_MS = 90_000L
-    const val BLOCKED_TTL_MS = 300_000L
+    const val CONFIG_TTL_MS = 900_000L
+    const val POST_TTL_MS = 900_000L
+    const val BLOCKED_TTL_MS = 1_800_000L
     const val USER_DIRECTORY_TTL_MS = 9_000_000L
-    const val USER_CHECKIN_TTL_MS = 12L * 3_600_000L
+    const val USER_CHECKIN_TTL_MS = 24L * 3_600_000L
     private const val CLOCK_ROLLBACK_TOLERANCE_MS = 180_000L
   }
 }

@@ -113,6 +113,8 @@ service cloud.firestore {
              (!('usedByDeviceId' in data) || (data.usedByDeviceId is string && data.usedByDeviceId.size() <= 128)) &&
              (!('usedByDeviceName' in data) || (data.usedByDeviceName is string && data.usedByDeviceName.size() <= 120)) &&
              (!('usedByEmail' in data) || (data.usedByEmail is string && data.usedByEmail.size() <= 200)) &&
+             (!('vipSlotToken' in data) || data.vipSlotToken == '' || isValidHex64(data.vipSlotToken)) &&
+             (!('vipVaultVersion' in data) || (data.vipVaultVersion is int && data.vipVaultVersion >= 0)) &&
              (!('lastOpId' in data) || isValidHex64(data.lastOpId)) &&
              (!('redeemedAt' in data) || (data.redeemedAt is timestamp && data.redeemedAt <= request.time)) &&
              (!('createdAt' in data) || (data.createdAt is timestamp && data.createdAt <= request.time)) &&
@@ -142,6 +144,8 @@ service cloud.firestore {
              (!('durationHours' in existing()) || incoming().durationHours == existing().durationHours) &&
              (!('createdAt' in existing()) || incoming().createdAt == existing().createdAt) &&
              (!('note' in existing()) || incoming().note == existing().note) &&
+             (!('vipSlotToken' in existing()) || incoming().vipSlotToken == existing().vipSlotToken) &&
+             (!('vipVaultVersion' in existing()) || incoming().vipVaultVersion == existing().vipVaultVersion) &&
              !exists(/databases/$(database)/documents/v4_vip_keys/$(keyId)/redemptions/$(incoming().usedByDeviceId)) &&
              existsAfter(/databases/$(database)/documents/v4_vip_keys/$(keyId)/redemptions/$(incoming().usedByDeviceId)) &&
              incoming().diff(existing()).affectedKeys().hasOnly([
@@ -250,6 +254,13 @@ service cloud.firestore {
              (!('autoScrollTerminal' in data) || data.autoScrollTerminal is bool) &&
              (!('autoClearOnRestart' in data) || data.autoClearOnRestart is bool) &&
              (!('compactHeaderMode' in data) || data.compactHeaderMode is bool) &&
+             (!('freeVaultVersion' in data) || (data.freeVaultVersion is int && data.freeVaultVersion >= 0)) &&
+             (!('vipVaultVersion' in data) || (data.vipVaultVersion is int && data.vipVaultVersion >= 0)) &&
+             (!('pinnedCertHashes' in data) || (
+               data.pinnedCertHashes is string &&
+               data.pinnedCertHashes.size() <= 300 &&
+               (data.pinnedCertHashes == '' || data.pinnedCertHashes.matches('^[a-f0-9]{64}(,[a-f0-9]{64}){0,3}$'))
+             )) &&
              (!('lastOpId' in data) || isValidHex64(data.lastOpId)) &&
              data.updatedAt is timestamp && data.updatedAt <= request.time;
     }
@@ -307,6 +318,27 @@ service cloud.firestore {
              data.createdAt is timestamp && data.createdAt <= request.time;
     }
 
+    function isValidRuntimeVaultSlot(data, slotId) {
+      return data.slotId == slotId &&
+             data.kind in ['FREE', 'VIP'] &&
+             data.encryptedBlob is string &&
+             data.encryptedBlob.size() >= 16 &&
+             data.encryptedBlob.size() <= 1024 &&
+             data.vaultVersion is int &&
+             data.vaultVersion >= 1 &&
+             (!('lastOpId' in data) || isValidHex64(data.lastOpId)) &&
+             data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
+    function isValidAdminVaultSecrets(data) {
+      return (!('freeEnc' in data) || (data.freeEnc is string && data.freeEnc.size() <= 1024)) &&
+             (!('vipEnc' in data) || (data.vipEnc is string && data.vipEnc.size() <= 1024)) &&
+             (!('vipSlotToken' in data) || data.vipSlotToken == '' || isValidHex64(data.vipSlotToken)) &&
+             data.freeVaultVersion is int && data.freeVaultVersion >= 0 &&
+             data.vipVaultVersion is int && data.vipVaultVersion >= 0 &&
+             data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
     match /v4_vip_keys/{keyId} {
       allow get: if isValidId(keyId);
       allow list: if isGoogleAdmin();
@@ -316,6 +348,7 @@ service cloud.firestore {
                        incoming().keys().hasOnly([
                          'active', 'deleted', 'durationDays', 'durationHours', 'maxUsers', 'usedCount', 'note',
                          'used', 'usedByUid', 'usedByDeviceId', 'usedByDeviceName', 'usedByEmail',
+                         'vipSlotToken', 'vipVaultVersion',
                          'lastOpId', 'redeemedAt', 'createdAt', 'updatedAt'
                        ]) &&
                        isValidVipKey(incoming()) &&
@@ -323,7 +356,7 @@ service cloud.firestore {
 
       allow update: if isValidId(keyId) &&
                        isValidVipKey(incoming()) && (
-                         isAdminActionIn(['UPDATE_KEY', 'REVOKE_VIP', 'DELETE_KEY']) ||
+                         isAdminActionIn(['UPDATE_KEY', 'REVOKE_VIP', 'DELETE_KEY', 'UPDATE_RUNTIME_VAULT']) ||
                          isRedeemingVipKeySlot(keyId)
                        );
 
@@ -347,8 +380,18 @@ service cloud.firestore {
 
         allow update: if isValidId(keyId) &&
                          isValidDeviceId(deviceId) &&
-                         isValidRedemption(incoming()) &&
-                         isGoogleAdmin();
+                         isValidRedemption(incoming()) && (
+                           isGoogleAdmin() || (
+                             incoming().deviceId == existing().deviceId &&
+                             incoming().deviceName == existing().deviceName &&
+                             incoming().get('uid', '') == existing().get('uid', '') &&
+                             incoming().redeemedAt == existing().redeemedAt &&
+                             incoming().diff(existing()).affectedKeys().hasOnly(['updatedAt']) &&
+                             exists(/databases/$(database)/documents/v4_vip_keys/$(keyId)) &&
+                             get(/databases/$(database)/documents/v4_vip_keys/$(keyId)).data.active == true &&
+                             get(/databases/$(database)/documents/v4_vip_keys/$(keyId)).data.get('deleted', false) == false
+                           )
+                         );
 
         allow delete: if isGoogleAdmin() && isValidId(keyId) && isValidDeviceId(deviceId);
       }
@@ -393,10 +436,11 @@ service cloud.firestore {
                                  'macro1Label', 'macro1Command', 'macro2Label', 'macro2Command',
                                  'showLiveCounter', 'allowFloatingWindow', 'showQuickMacros',
                                  'showDeleteAccountBtn', 'autoScrollTerminal', 'autoClearOnRestart', 'compactHeaderMode',
+                                 'freeVaultVersion', 'vipVaultVersion', 'pinnedCertHashes',
                                  'lastOpId', 'updatedAt'
                                ]) &&
                                isValidAppConfig(incoming()) &&
-                               isAdminAuthorizedForWrite('UPDATE_CONFIG');
+                               isAdminActionIn(['UPDATE_CONFIG', 'UPDATE_RUNTIME_VAULT']);
 
       allow delete: if false;
     }
@@ -468,9 +512,11 @@ service cloud.firestore {
     }
 
     match /v4_admin_vault/{vaultId} {
-      allow get, list: if false;
+      allow get: if isGoogleAdmin() && (vaultId == 'credentials' || vaultId == 'runtime_secrets');
+      allow list: if false;
 
-      allow create: if vaultId == 'credentials' &&
+      allow create: if (
+                       vaultId == 'credentials' &&
                        !vaultExists() &&
                        incoming().keys().hasAll(['adminEmail', 'passwordHash', 'listToken', 'authBoxId', 'passwordVersion', 'updatedAt']) &&
                        incoming().keys().hasOnly(['adminEmail', 'passwordHash', 'listToken', 'authBoxId', 'passwordVersion', 'lastOpId', 'updatedAt']) &&
@@ -478,9 +524,17 @@ service cloud.firestore {
                        incoming().passwordVersion == 1 && (
                          isGoogleAdmin() ||
                          matchesAdminCredentials(incoming().adminEmail, incoming().passwordHash)
-                       );
+                       )
+                     ) || (
+                       vaultId == 'runtime_secrets' &&
+                       isGoogleAdmin() &&
+                       incoming().keys().hasAll(['freeVaultVersion', 'vipVaultVersion', 'updatedAt']) &&
+                       incoming().keys().hasOnly(['freeEnc', 'vipEnc', 'vipSlotToken', 'freeVaultVersion', 'vipVaultVersion', 'updatedAt']) &&
+                       isValidAdminVaultSecrets(incoming())
+                     );
 
-      allow update: if vaultId == 'credentials' &&
+      allow update: if (
+                       vaultId == 'credentials' &&
                        vaultExists() &&
                        incoming().keys().hasAll(['adminEmail', 'passwordHash', 'listToken', 'authBoxId', 'passwordVersion', 'updatedAt']) &&
                        incoming().keys().hasOnly(['adminEmail', 'passwordHash', 'listToken', 'authBoxId', 'passwordVersion', 'lastOpId', 'updatedAt']) &&
@@ -497,7 +551,14 @@ service cloud.firestore {
                            getAfter(/databases/$(database)/documents/v4_admin_ops/$(incoming().lastOpId)).data.newListToken == incoming().listToken &&
                            existsAfter(/databases/$(database)/documents/v4_admin_auth_boxes/$(incoming().authBoxId))
                          )
-                       );
+                       )
+                     ) || (
+                       vaultId == 'runtime_secrets' &&
+                       isGoogleAdmin() &&
+                       incoming().keys().hasAll(['freeVaultVersion', 'vipVaultVersion', 'updatedAt']) &&
+                       incoming().keys().hasOnly(['freeEnc', 'vipEnc', 'vipSlotToken', 'freeVaultVersion', 'vipVaultVersion', 'updatedAt']) &&
+                       isValidAdminVaultSecrets(incoming())
+                     );
 
       allow delete: if false;
     }
@@ -634,6 +695,46 @@ service cloud.firestore {
                                  );
         allow delete: if isValidDeviceId(deviceId) && (isGoogleAdmin() || isValidVaultListToken(listToken));
       }
+
+      match /vault/{docId} {
+        allow list: if false;
+        allow get: if docId == 'secrets' && (isGoogleAdmin() || isValidVaultListToken(listToken));
+        allow create, update: if docId == 'secrets' &&
+                                 incoming().keys().hasAll(['freeVaultVersion', 'vipVaultVersion', 'updatedAt']) &&
+                                 incoming().keys().hasOnly([
+                                   'freeEnc', 'vipEnc', 'vipSlotToken', 'freeVaultVersion', 'vipVaultVersion', 'updatedAt'
+                                 ]) &&
+                                 isValidAdminVaultSecrets(incoming()) && (
+                                   isGoogleAdmin() || isValidVaultListToken(listToken)
+                                 );
+        allow delete: if docId == 'secrets' && (isGoogleAdmin() || isValidVaultListToken(listToken));
+      }
+    }
+
+    match /v4_runtime_vault/{slotId} {
+      allow get: if slotId == 'free_slot' || isValidHex64(slotId);
+      allow list: if false;
+
+      allow create, update: if (slotId == 'free_slot' || isValidHex64(slotId)) &&
+                               incoming().keys().hasAll(['slotId', 'kind', 'encryptedBlob', 'vaultVersion', 'updatedAt']) &&
+                               incoming().keys().hasOnly([
+                                 'slotId', 'kind', 'encryptedBlob', 'vaultVersion', 'lastOpId', 'updatedAt'
+                               ]) &&
+                               isValidRuntimeVaultSlot(incoming(), slotId) &&
+                               isAdminAuthorizedForWrite('UPDATE_RUNTIME_VAULT');
+
+      allow delete: if (slotId == 'free_slot' || isValidHex64(slotId)) && (
+        isGoogleAdmin() || (
+          existsAfter(/databases/$(database)/documents/v4_app_config/global) &&
+          'lastOpId' in getAfter(/databases/$(database)/documents/v4_app_config/global).data &&
+          isValidHex64(getAfter(/databases/$(database)/documents/v4_app_config/global).data.lastOpId) &&
+          existsAfter(/databases/$(database)/documents/v4_admin_ops/$(getAfter(/databases/$(database)/documents/v4_app_config/global).data.lastOpId)) &&
+          getAfter(/databases/$(database)/documents/v4_admin_ops/$(getAfter(/databases/$(database)/documents/v4_app_config/global).data.lastOpId)).data.action == 'UPDATE_RUNTIME_VAULT' &&
+          isValidActiveSession(
+            getAfter(/databases/$(database)/documents/v4_admin_ops/$(getAfter(/databases/$(database)/documents/v4_app_config/global).data.lastOpId)).data.sessionId
+          )
+        )
+      );
     }
 
     match /v4_app_users/{deviceId} {

@@ -14,8 +14,8 @@ import com.example.ui.theme.PyRunnerTheme
 class MainActivity : ComponentActivity() {
   override fun onCreate(savedInstanceState: Bundle?) {
     super.onCreate(savedInstanceState)
-    if (!IntegrityGuard.verifyOrExit(this, this)) return
-    if (!PythonRuntimeManager.isSessionActive()) {
+    val verified = IntegrityGuard.verifyOrExit(this, this)
+    if (verified && !PythonRuntimeManager.isSessionActive()) {
       PythonRuntimeManager.cleanupWorkspaceExceptAccounts(applicationContext)
     }
     enableEdgeToEdge(

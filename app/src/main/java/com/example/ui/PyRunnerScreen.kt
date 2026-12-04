@@ -12,6 +12,7 @@ import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.provider.Settings
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
@@ -171,6 +172,14 @@ fun PyRunnerScreen() {
   val state by viewModel.uiState.collectAsStateWithLifecycle()
   val lifecycleOwner = LocalLifecycleOwner.current
   val imeBottomPx = WindowInsets.ime.getBottom(LocalDensity.current)
+
+  state.permanentLockReason?.let { lockReason ->
+    PermanentCrackLockScreen(
+      reason = lockReason,
+      deviceShieldId = state.vipState.deviceShieldId,
+    )
+    return
+  }
 
   LaunchedEffect(Unit) {
     val act = context.findActivity()
@@ -587,10 +596,25 @@ fun PyRunnerScreen() {
       isPasswordChanging = state.isAdminPasswordChanging,
       passwordChangeError = state.adminPasswordChangeError,
       passwordChangeSuccess = state.adminPasswordChangeSuccess,
+      vaultSecretsStatus = state.vaultSecretsStatus,
+      isVaultSecretsSaving = state.isVaultSecretsSaving,
+      vaultSecretsError = state.vaultSecretsError,
+      vaultSecretsSuccess = state.vaultSecretsSuccess,
+      currentSigningCertSha256 = state.currentSigningCertSha256,
+      pyLockState = state.pyLockToolState,
       rgbSweepBrush = rgbSweepBrush,
       onClearNotice = viewModel::clearAdminNotice,
       onClearPasswordMessages = viewModel::clearAdminPasswordChangeMessages,
       onChangeOnlinePassword = viewModel::changeAdminOnlinePassword,
+      onSaveVaultPasswords = viewModel::saveAdminVaultPasswords,
+      onPinCurrentApkSignature = viewModel::pinCurrentApkSignature,
+      onClearPinnedSignatures = viewModel::clearPinnedApkSignatures,
+      onClearVaultSecretMessages = viewModel::clearAdminVaultSecretMessages,
+      onPickPyLockUri = viewModel::onScriptUriPickedForPyLock,
+      onEncryptPyLockScript = viewModel::encryptSelectedScriptWithPyLock,
+      onDirectDownloadPyLock = viewModel::downloadLockedPyScriptToDownloads,
+      onClearPyLockTool = viewModel::clearPyLockTool,
+      onClearPyLockMessages = viewModel::clearPyLockMessages,
       onSignOutAdmin = { viewModel.signOutAdmin(credentialManager) },
       onRefreshKeys = viewModel::adminRefreshKeys,
       onForceSyncUsers = viewModel::adminForceSyncUsers,
@@ -1054,6 +1078,128 @@ fun PyRunnerScreen() {
     rgbSweepBrush = rgbSweepBrush,
     onDismiss = viewModel::dismissVipUnlockCelebration,
   )
+  }
+}
+
+@Composable
+private fun PermanentCrackLockScreen(
+  reason: String,
+  deviceShieldId: String,
+) {
+  BackHandler {}
+  Scaffold(
+    modifier = Modifier
+      .fillMaxSize()
+      .testTag("permanent_crack_lock_screen"),
+    containerColor = Color(0xFF0A0306),
+    contentWindowInsets = WindowInsets.safeDrawing,
+  ) { innerPadding ->
+    Box(
+      modifier = Modifier
+        .fillMaxSize()
+        .background(
+          Brush.verticalGradient(
+            colors = listOf(
+              Color(0xFF19040B),
+              Color(0xFF0B0205),
+              Color(0xFF16040A),
+            ),
+          ),
+        )
+        .padding(innerPadding)
+        .padding(horizontal = 24.dp, vertical = 20.dp),
+      contentAlignment = Alignment.Center,
+    ) {
+      Surface(
+        color = Color(0xFF16080D),
+        shape = RoundedCornerShape(24.dp),
+        border = BorderStroke(1.6.dp, SignalCrimson.copy(alpha = 0.8f)),
+        shadowElevation = 18.dp,
+        modifier = Modifier
+          .fillMaxWidth()
+          .widthIn(max = 460.dp),
+      ) {
+        Column(
+          modifier = Modifier.padding(horizontal = 22.dp, vertical = 26.dp),
+          horizontalAlignment = Alignment.CenterHorizontally,
+          verticalArrangement = Arrangement.spacedBy(14.dp),
+        ) {
+          Surface(
+            color = SignalCrimson.copy(alpha = 0.16f),
+            shape = CircleShape,
+            border = BorderStroke(1.4.dp, SignalCrimson.copy(alpha = 0.7f)),
+            modifier = Modifier.size(68.dp),
+          ) {
+            Box(contentAlignment = Alignment.Center) {
+              Icon(
+                imageVector = AppIcons.GppBad,
+                contentDescription = null,
+                tint = SignalCrimson,
+                modifier = Modifier.size(36.dp),
+              )
+            }
+          }
+
+          Surface(
+            color = SignalCrimson.copy(alpha = 0.18f),
+            shape = RoundedCornerShape(999.dp),
+            border = BorderStroke(0.9.dp, SignalCrimson.copy(alpha = 0.65f)),
+          ) {
+            Text(
+              text = stringResource(R.string.crack_lock_badge),
+              style = MaterialTheme.typography.labelSmall.copy(
+                fontWeight = FontWeight.ExtraBold,
+                letterSpacing = 1.sp,
+              ),
+              color = SignalCrimson,
+              modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp),
+            )
+          }
+
+          Text(
+            text = stringResource(R.string.crack_lock_title),
+            style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.ExtraBold),
+            color = Color(0xFFFFE4EA),
+            textAlign = TextAlign.Center,
+          )
+
+          Text(
+            text = stringResource(R.string.crack_lock_message),
+            style = MaterialTheme.typography.bodyMedium,
+            color = Color(0xFFF3C5CE),
+            textAlign = TextAlign.Center,
+          )
+
+          Surface(
+            color = Color(0xFF210A11),
+            shape = RoundedCornerShape(12.dp),
+            border = BorderStroke(0.9.dp, SignalCrimson.copy(alpha = 0.4f)),
+            modifier = Modifier.fillMaxWidth(),
+          ) {
+            Column(
+              modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+              verticalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+              Text(
+                text = "DETECTION: $reason",
+                fontFamily = JetBrainsMonoFamily,
+                fontSize = 10.5.sp,
+                fontWeight = FontWeight.Bold,
+                color = SignalCrimson,
+              )
+              if (deviceShieldId.isNotBlank()) {
+                Text(
+                  text = "DEVICE ID: ${deviceShieldId.take(16).uppercase()}",
+                  fontFamily = JetBrainsMonoFamily,
+                  fontSize = 10.sp,
+                  color = Color(0xFFD998A6),
+                )
+              }
+            }
+          }
+        }
+      }
+    }
   }
 }
 

@@ -61,6 +61,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.R
 import com.example.firebase.AdminLockoutRecord
+import com.example.firebase.AdminVaultSecretsStatus
 import com.example.firebase.AppUserRecord
 import com.example.firebase.BlockedDeviceRecord
 import com.example.firebase.GlobalAppConfigRecord
@@ -99,10 +100,25 @@ internal fun AdminControlCenterScreen(
   isPasswordChanging: Boolean,
   passwordChangeError: String?,
   passwordChangeSuccess: String?,
+  vaultSecretsStatus: AdminVaultSecretsStatus,
+  isVaultSecretsSaving: Boolean,
+  vaultSecretsError: String?,
+  vaultSecretsSuccess: String?,
+  currentSigningCertSha256: String,
+  pyLockState: PyLockToolState,
   rgbSweepBrush: Brush,
   onClearNotice: () -> Unit,
   onClearPasswordMessages: () -> Unit,
   onChangeOnlinePassword: (currentPassword: String, newPassword: String, confirmPassword: String) -> Unit,
+  onSaveVaultPasswords: (freePassword: String, vipPassword: String) -> Unit,
+  onPinCurrentApkSignature: () -> Unit,
+  onClearPinnedSignatures: () -> Unit,
+  onClearVaultSecretMessages: () -> Unit,
+  onPickPyLockUri: (android.net.Uri) -> Unit,
+  onEncryptPyLockScript: (mode: PyLockPasswordMode, customPassword: String, keepExactName: Boolean) -> Unit,
+  onDirectDownloadPyLock: ((String) -> Unit) -> Unit,
+  onClearPyLockTool: () -> Unit,
+  onClearPyLockMessages: () -> Unit,
   onSignOutAdmin: () -> Unit,
   onRefreshKeys: () -> Unit,
   onForceSyncUsers: () -> Unit,
@@ -525,6 +541,7 @@ internal fun AdminControlCenterScreen(
             )
             5 -> AdminSecurityTab(
               vipState = vipState,
+              globalConfig = globalConfig,
               totalKeysCount = adminKeys.size,
               openKeysCount = openKeysCount,
               blockedDevicesCount = adminBlockedDevices.size,
@@ -532,8 +549,23 @@ internal fun AdminControlCenterScreen(
               isPasswordChanging = isPasswordChanging,
               passwordChangeError = passwordChangeError,
               passwordChangeSuccess = passwordChangeSuccess,
+              vaultSecretsStatus = vaultSecretsStatus,
+              isVaultSecretsSaving = isVaultSecretsSaving,
+              vaultSecretsError = vaultSecretsError,
+              vaultSecretsSuccess = vaultSecretsSuccess,
+              currentSigningCertSha256 = currentSigningCertSha256,
+              pyLockState = pyLockState,
               onClearPasswordMessages = onClearPasswordMessages,
               onChangeOnlinePassword = onChangeOnlinePassword,
+              onSaveVaultPasswords = onSaveVaultPasswords,
+              onPinCurrentApkSignature = onPinCurrentApkSignature,
+              onClearPinnedSignatures = onClearPinnedSignatures,
+              onClearVaultSecretMessages = onClearVaultSecretMessages,
+              onPickPyLockUri = onPickPyLockUri,
+              onEncryptPyLockScript = onEncryptPyLockScript,
+              onDirectDownloadPyLock = onDirectDownloadPyLock,
+              onClearPyLockTool = onClearPyLockTool,
+              onClearPyLockMessages = onClearPyLockMessages,
               onShowNotice = onShowNotice,
               onSignOutAdmin = onSignOutAdmin,
             )

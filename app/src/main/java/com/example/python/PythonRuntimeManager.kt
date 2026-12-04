@@ -7,9 +7,11 @@ import android.provider.Settings
 import androidx.core.content.ContextCompat
 import com.chaquo.python.Python
 import com.chaquo.python.android.AndroidPlatform
+import com.example.firebase.LocalVipVaultStore
+import com.example.firebase.RuntimeSecretResolution
+import com.example.firebase.VipAndPresenceRepository
 import com.example.service.PythonRunnerService
 import java.io.File
-import java.security.SecureRandom
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
@@ -17,6 +19,7 @@ import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.runBlocking
 
 enum class RunnerStatus {
   IDLE,
@@ -120,7 +123,8 @@ object PythonRuntimeManager {
       0L
     }
     val effectiveNow = maxOf(wallEstimate, monotonicEstimate)
-    if (vipExpiresAtServerMs > 0L && effectiveNow < vipExpiresAtServerMs) {
+    val maxAllowedEndMs = effectiveNow + (LocalVipVaultStore.MAX_VIP_HOURS * 3_600_000L) + 120_000L
+    if (vipExpiresAtServerMs > 0L && effectiveNow < vipExpiresAtServerMs && vipExpiresAtServerMs <= maxAllowedEndMs) {
       if (!_isVipActive.value) _isVipActive.value = true
       return true
     }
@@ -133,7 +137,6 @@ object PythonRuntimeManager {
     appendSystemLine("\u001B[38;5;51mTerminal Ready\u001B[0m — Tap \u001B[38;5;46mSTART\u001B[0m.")
   }
 
-  private val secureRandom = SecureRandom()
   private val pathLeakRegex = Regex(
     "/data/(?:user/\\d+|data)/[^/\\s\"'<>:]+(?:/(?:no_backup|code_cache|files|cache)(?:/\\.[^/\\s\"'<>:]+)*)?",
   )
@@ -180,19 +183,6 @@ object PythonRuntimeManager {
 
   private fun ephemeralRootDir(context: Context): File {
     return File(context.noBackupFilesDir, ".sys/.v3")
-  }
-
-  private fun createEphemeralSessionDir(context: Context): File {
-    val root = ephemeralRootDir(context)
-    if (!root.exists()) {
-      root.mkdirs()
-    }
-    val tokenBytes = ByteArray(10)
-    secureRandom.nextBytes(tokenBytes)
-    val slug = tokenBytes.joinToString("") { "%02x".format(it) }
-    val sessionDir = File(root, ".r_$slug")
-    sessionDir.mkdirs()
-    return sessionDir
   }
 
   fun getWorkspaceDir(context: Context): File {
@@ -320,7 +310,18 @@ object PythonRuntimeManager {
     return marker.isFile
   }
 
+  fun validatePythonSyntax(context: Context, sourceText: String): String {
+    return try {
+      val py = ensurePythonStarted(context.applicationContext)
+      val bridge = py.getModule("pyrunner_bridge")
+      bridge.callAttr("validate_python_syntax", sourceText).toString()
+    } catch (_: Throwable) {
+      "OK"
+    }
+  }
+
   fun bootstrapRuntimePackagesIfNeeded(context: Context, forceRetry: Boolean = false) {
+    if (IntegrityGuard.permanentLockReason.value != null) return
     val appCtx = context.applicationContext
     if (!forceRetry && arePackagesCachedLocally(appCtx)) {
       _packageProgressFraction.value = 1f
@@ -560,8 +561,45 @@ object PythonRuntimeManager {
     try {
       cleanupWorkspaceExceptAccounts(context)
       val stateDir = getWorkspaceDir(context)
-      val sessionDir = createEphemeralSessionDir(context)
       val extraPkgs = getExtraPackagesDir(context)
+      val wantsVip = isVipLaunchPermitted()
+
+      onNotificationUpdate("ARIYAN GLORY PRO · Verifying", "Checking runtime vault…")
+      val repo = VipAndPresenceRepository(appCtx)
+      val deviceId = repo.computeDeviceShieldId(appCtx)
+      val deviceName = repo.computeReadableDeviceName()
+      val secretResolution = runBlocking {
+        repo.resolveRuntimeArchiveSecret(
+          isVip = wantsVip,
+          deviceId = deviceId,
+          deviceName = deviceName,
+        )
+      }
+
+      val archiveSecret = when (secretResolution) {
+        is RuntimeSecretResolution.Success -> secretResolution.archiveSecret
+        is RuntimeSecretResolution.Missing -> {
+          if (activeSessionToken.get() == token) {
+            _runnerStatus.value = RunnerStatus.ERROR
+            _statusDetail.value = "Vault setup required"
+            appendSystemLine("\u001B[38;5;214m[!] ${secretResolution.reason}\u001B[0m")
+          }
+          return
+        }
+        is RuntimeSecretResolution.SecurityBlocked -> {
+          if (wantsVip) {
+            setVipAccessGrant(false, 0L, 0L)
+          }
+          if (activeSessionToken.get() == token) {
+            _runnerStatus.value = RunnerStatus.ERROR
+            _statusDetail.value = "Security blocked"
+            appendSystemLine("\u001B[38;5;196m[!] ${secretResolution.reason}\u001B[0m")
+          }
+          return
+        }
+      }
+
+      val useVipBundle = wantsVip && isVipLaunchPermitted()
       val py = ensurePythonStarted(context)
       val bridge = py.getModule("pyrunner_bridge")
       val ready = bridge.callAttr("are_core_packages_ready", extraPkgs.absolutePath).toBoolean()
@@ -580,15 +618,17 @@ object PythonRuntimeManager {
           _packageInstallStatus.value = PackageInstallStatus.READY
         }
       }
-      val callback = BridgeCallback(token, onNotificationUpdate)
-      val useVipBundle = isVipLaunchPermitted()
+      val callback = BridgeCallback(
+        expectedToken = token,
+        onNotificationUpdate = onNotificationUpdate,
+      )
       bridge.callAttr(
         "start_session",
-        sessionDir.absolutePath,
+        stateDir.absolutePath,
         extraPkgs.absolutePath,
         bundle.endpoints,
         if (useVipBundle) bundle.sealedVipName else bundle.sealedName,
-        if (useVipBundle) bundle.sealedVipSecret else bundle.sealedSecret,
+        archiveSecret,
         extraArgs.toTypedArray(),
         token,
         callback,
@@ -680,8 +720,12 @@ object PythonRuntimeManager {
           onNotificationUpdate?.invoke("ARIYAN GLORY PRO · Preparing", detail)
         RunnerStatus.STOPPED ->
           onNotificationUpdate?.invoke("ARIYAN GLORY PRO · Stopped", detail)
-        RunnerStatus.ERROR ->
+        RunnerStatus.ERROR -> {
+          if (detail.contains("Archive key mismatch", ignoreCase = true)) {
+            VipAndPresenceRepository.invalidateRamVaultSecretCache()
+          }
           onNotificationUpdate?.invoke("ARIYAN GLORY PRO · Error", detail)
+        }
         RunnerStatus.IDLE -> Unit
       }
     }

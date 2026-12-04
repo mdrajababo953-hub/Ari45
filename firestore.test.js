@@ -739,3 +739,126 @@ test("V4 User Directory (v4_app_users): device check-in, immutable firstSeenAt, 
     client.collection("v4_app_users").orderBy("lastSeenAt", "desc").limit(150).get()
   );
 });
+
+test("V4 Runtime Vault & Admin Secrets: public cannot list or write slots; same device can heartbeat updatedAt without mutating redeemedAt", async () => {
+  const client = deviceDb();
+  const gAdmin = adminDb();
+  const past = new Date(Date.now() - 2000);
+  const later = new Date(Date.now() - 500);
+  const vipSlotToken1 = randomHex64();
+  const vipSlotToken2 = randomHex64();
+
+  // Public cannot write runtime vault slots or list collection
+  await assertFails(
+    client.collection("v4_runtime_vault").doc("free_slot").set({
+      slotId: "free_slot",
+      kind: "FREE",
+      encryptedBlob: "ZmFrZWJsb2IxMjM0NTY=",
+      vaultVersion: 1,
+      updatedAt: past,
+    })
+  );
+  await assertFails(client.collection("v4_runtime_vault").get());
+
+  // Google-Admin writes Free & VIP runtime slots + global versions + VIP key pointing to vipSlotToken1
+  const b1 = gAdmin.batch();
+  b1.set(gAdmin.collection("v4_runtime_vault").doc("free_slot"), {
+    slotId: "free_slot",
+    kind: "FREE",
+    encryptedBlob: "ZnJlZV9lbmNyeXB0ZWRfYmxvYl9hYmM=",
+    vaultVersion: 1,
+    updatedAt: past,
+  });
+  b1.set(gAdmin.collection("v4_runtime_vault").doc(vipSlotToken1), {
+    slotId: vipSlotToken1,
+    kind: "VIP",
+    encryptedBlob: "dmlwX2VuY3J5cHRlZF9ibG9iX3h5eg==",
+    vaultVersion: 1,
+    updatedAt: past,
+  });
+  b1.set(gAdmin.collection("v4_app_config").doc("global"), {
+    freeVaultVersion: 1,
+    vipVaultVersion: 1,
+    pinnedCertHashes: "a".repeat(64),
+    updatedAt: past,
+  });
+  b1.set(gAdmin.collection("v4_vip_keys").doc("VAULT-VIP-1"), {
+    active: true,
+    deleted: false,
+    durationDays: 1,
+    durationHours: 24,
+    maxUsers: 2,
+    usedCount: 0,
+    used: false,
+    vipSlotToken: vipSlotToken1,
+    vipVaultVersion: 1,
+    createdAt: past,
+    updatedAt: past,
+  });
+  b1.set(gAdmin.collection("v4_admin_vault").doc("runtime_secrets"), {
+    freeEnc: "ZnJlZV9zZWNyZXRfYWRtaW4=",
+    vipEnc: "dmlwX3NlY3JldF9hZG1pbg==",
+    vipSlotToken: vipSlotToken1,
+    freeVaultVersion: 1,
+    vipVaultVersion: 1,
+    updatedAt: past,
+  });
+  await assertSucceeds(b1.commit());
+
+  // Public cannot read admin secrets or list runtime_vault, but can get free_slot and capability VIP slot
+  await assertFails(client.collection("v4_admin_vault").doc("runtime_secrets").get());
+  await assertSucceeds(gAdmin.collection("v4_admin_vault").doc("runtime_secrets").get());
+  await assertSucceeds(client.collection("v4_runtime_vault").doc("free_slot").get());
+  await assertSucceeds(client.collection("v4_runtime_vault").doc(vipSlotToken1).get());
+
+  // Device A redeems VIP key
+  const redeemBatch = client.batch();
+  redeemBatch.set(client.collection("v4_vip_keys").doc("VAULT-VIP-1").collection("redemptions").doc(DEVICE_A), {
+    deviceId: DEVICE_A,
+    deviceName: "Honor X9b",
+    uid: "",
+    redeemedAt: past,
+    updatedAt: past,
+  });
+  redeemBatch.update(client.collection("v4_vip_keys").doc("VAULT-VIP-1"), {
+    usedCount: 1,
+    used: false,
+    usedByUid: "",
+    usedByDeviceId: DEVICE_A,
+    usedByDeviceName: "Honor X9b",
+    usedByEmail: "",
+    redeemedAt: past,
+    updatedAt: past,
+  });
+  await assertSucceeds(redeemBatch.commit());
+
+  // Device A CAN heartbeat updatedAt for Google Server Time proof, CANNOT alter redeemedAt
+  await assertFails(
+    client.collection("v4_vip_keys").doc("VAULT-VIP-1").collection("redemptions").doc(DEVICE_A).update({
+      redeemedAt: later,
+      updatedAt: later,
+    })
+  );
+  await assertSucceeds(
+    client.collection("v4_vip_keys").doc("VAULT-VIP-1").collection("redemptions").doc(DEVICE_A).update({
+      updatedAt: later,
+    })
+  );
+
+  // Rotate VIP slot atomically as Admin and delete old slot
+  const b2 = gAdmin.batch();
+  b2.set(gAdmin.collection("v4_runtime_vault").doc(vipSlotToken2), {
+    slotId: vipSlotToken2,
+    kind: "VIP",
+    encryptedBlob: "cm90YXRlZF92aXBfYmxvYl8y",
+    vaultVersion: 2,
+    updatedAt: later,
+  });
+  b2.delete(gAdmin.collection("v4_runtime_vault").doc(vipSlotToken1));
+  b2.update(gAdmin.collection("v4_app_config").doc("global"), {
+    vipVaultVersion: 2,
+    updatedAt: later,
+  });
+  await assertSucceeds(b2.commit());
+});
+

@@ -1,19 +1,36 @@
 package com.example.python
 
 import android.app.Activity
+import android.app.NotificationChannel
+import android.app.NotificationManager
 import android.content.Context
 import android.content.Intent
+import android.content.pm.ApplicationInfo
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Debug
-import android.os.Process
 import android.view.ViewGroup
+import androidx.core.app.NotificationCompat
+import androidx.core.content.ContextCompat
+import com.example.BuildConfig
 import com.example.MainActivity
 import com.example.R
+import com.example.firebase.LocalVipVaultStore
 import com.example.service.PythonRunnerService
-import kotlin.system.exitProcess
+import java.io.File
+import java.security.MessageDigest
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 
 object IntegrityGuard {
+
+  private const val SLOT_TAMPER_LOCK = "t_s4.bin"
+  private const val TAMPER_NOTIF_CHANNEL_ID = "ariyan_security_lock_v4"
+  private const val TAMPER_NOTIF_ID = 9404
+
+  private val _permanentLockReason = MutableStateFlow<String?>(null)
+  val permanentLockReason: StateFlow<String?> = _permanentLockReason.asStateFlow()
 
   private val ALLOWED_ACTIVITIES = setOf(
     "com.example.MainActivity",
@@ -38,73 +55,229 @@ object IntegrityGuard {
 
   private val ALLOWED_MAIN_METHODS = setOf("onCreate", "onResume")
 
+  // Public AOSP testkey / common re-signing test certificates (lowercase SHA-256 hex)
+  private val KNOWN_PUBLIC_TEST_CERTS = setOf(
+    "a40da80a59d170caa950cf15c18c454d47a39b26989d8b640ecd745ba71bf5dc", // AOSP testkey
+    "61ed377e85d386a8dfee6b864bd85b0bfaa5af81404a3d5a5178bb71b9f8f8f8",
+    "38918a453d07199354f8b19af05ec6562ced5788a0f6b4b389d5594c0c40df96",
+  )
+
+  private val HOOK_CLASSES = arrayOf(
+    "de.robv.android.xposed.XposedBridge",
+    "de.robv.android.xposed.XposedHelpers",
+    "org.lsposed.lspd.core.Startup",
+    "com.saurik.substrate.MS",
+  )
+
+  private val SUSPICIOUS_MAP_MARKERS = arrayOf(
+    "frida-agent",
+    "frida-gadget",
+    "libfrida",
+    "libxposed",
+    "liblsposed",
+    "libsubstrate",
+    "edxposed",
+  )
+
+  private fun isRobolectricHost(): Boolean {
+    return Build.FINGERPRINT.equals("robolectric", ignoreCase = true)
+  }
+
   @Suppress("DEPRECATION")
-  fun verify(context: Context, activity: Activity? = null): Boolean {
+  fun getSigningCertSha256(context: Context): String {
+    if (isRobolectricHost()) return "robolectric"
     return try {
-      if (Debug.isDebuggerConnected() || Debug.waitingForDebugger()) {
-        return false
-      }
       val appCtx = context.applicationContext
+      val pm = appCtx.packageManager
+      val certs = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+        val pkgInfo = pm.getPackageInfo(appCtx.packageName, PackageManager.GET_SIGNING_CERTIFICATES)
+        val info = pkgInfo.signingInfo ?: return ""
+        if (info.hasMultipleSigners()) return ""
+        info.apkContentsSigners
+      } else {
+        val pkgInfo = pm.getPackageInfo(appCtx.packageName, PackageManager.GET_SIGNATURES)
+        val sigs = pkgInfo.signatures ?: return ""
+        if (sigs.size != 1) return ""
+        sigs
+      }
+      if (certs.isNullOrEmpty()) return ""
+      val digest = MessageDigest.getInstance("SHA-256").digest(certs[0].toByteArray())
+      digest.joinToString("") { "%02x".format(it) }
+    } catch (_: Throwable) {
+      ""
+    }
+  }
+
+  fun verifyPinnedSignature(context: Context, pinnedCsv: String): Boolean {
+    val clean = pinnedCsv.trim().lowercase()
+    if (clean.isEmpty() || isRobolectricHost()) return true
+    val allowed = clean.split(',').map { it.trim() }.filter { it.length == 64 }.toSet()
+    if (allowed.isEmpty()) return true
+    val actual = getSigningCertSha256(context)
+    return actual.length == 64 && actual in allowed
+  }
+
+  private fun hasActiveInstrumentationOrHooks(): Boolean {
+    if (isRobolectricHost()) return false
+    for (clsName in HOOK_CLASSES) {
+      try {
+        Class.forName(clsName, false, IntegrityGuard::class.java.classLoader)
+        return true
+      } catch (_: Throwable) {
+      }
+    }
+    try {
+      val mapsFile = File("/proc/self/maps")
+      if (mapsFile.isFile) {
+        val content = mapsFile.readText(Charsets.UTF_8).lowercase()
+        for (marker in SUSPICIOUS_MAP_MARKERS) {
+          if (content.contains(marker)) return true
+        }
+      }
+    } catch (_: Throwable) {
+    }
+    if (!BuildConfig.DEBUG) {
+      try {
+        val status = File("/proc/self/status")
+        if (status.isFile) {
+          val line = status.useLines { lines ->
+            lines.firstOrNull { it.startsWith("TracerPid:") }
+          }
+          val tracer = line?.substringAfter(':')?.trim()?.toIntOrNull() ?: 0
+          if (tracer > 0) return true
+        }
+      } catch (_: Throwable) {
+      }
+    }
+    return false
+  }
+
+  private fun tamperAad(appCtx: Context): String = "${appCtx.packageName}|TAMPER_LOCK_V4"
+
+  @Volatile
+  private var crackNotifSentInProcess = false
+
+  fun isTamperLocked(context: Context): Boolean {
+    return try {
+      val appCtx = context.applicationContext
+      HardwareCryptoVault.readSealedBytes(
+        context = appCtx,
+        slotFileName = SLOT_TAMPER_LOCK,
+        aadString = tamperAad(appCtx),
+      ) != null
+    } catch (_: Throwable) {
+      false
+    }
+  }
+
+  internal fun clearTamperLockForRobolectric(context: Context) {
+    if (!isRobolectricHost()) return
+    HardwareCryptoVault.deleteSlot(context.applicationContext, SLOT_TAMPER_LOCK)
+    _permanentLockReason.value = null
+    crackNotifSentInProcess = false
+  }
+
+  @Suppress("DEPRECATION")
+  fun verifyWithReason(context: Context, activity: Activity? = null): String? {
+    return try {
+      val appCtx = context.applicationContext
+      if (isTamperLocked(appCtx)) {
+        return "Device permanently blocked due to app tampering or crack attempt."
+      }
+      if (Debug.isDebuggerConnected() || Debug.waitingForDebugger()) {
+        return "Debugger detected."
+      }
+      if (hasActiveInstrumentationOrHooks()) {
+        return "Runtime hook framework (Frida / Xposed / LSPosed) detected."
+      }
       val pkgName = appCtx.packageName
       if (!RuntimeVault.isPackageDigestValid(pkgName)) {
-        return false
+        return "Modified package identity detected."
       }
 
       val resName = appCtx.getString(R.string.app_name)
       if (!RuntimeVault.isAppNameDigestValid(resName)) {
-        return false
+        return "Modified app identity detected."
       }
 
       val dbId = appCtx.getString(R.string.firestore_database_id)
       if (!RuntimeVault.isFirestoreDbDigestValid(dbId)) {
-        return false
+        return "Modified database configuration detected."
       }
 
       if (!RuntimeVault.isAdminEmailDigestValid(com.example.firebase.VipAndPresenceRepository.ADMIN_EMAIL)) {
-        return false
+        return "Unauthorized admin configuration modification detected."
       }
 
       val appInfo = appCtx.applicationInfo
+      if (!BuildConfig.DEBUG && !isRobolectricHost()) {
+        if ((appInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE) != 0) {
+          return "Debuggable APK tampering detected."
+        }
+      }
       if (appInfo.className != null && appInfo.className != "android.app.Application") {
-        return false
+        return "Modified Application class detected."
       }
       val nonLoc = appInfo.nonLocalizedLabel?.toString()
       if (nonLoc != null && !RuntimeVault.isAppNameDigestValid(nonLoc)) {
-        return false
+        return "Modified manifest label detected."
       }
       if (appInfo.labelRes != 0) {
         val manifestResName = appCtx.getString(appInfo.labelRes)
         if (!RuntimeVault.isAppNameDigestValid(manifestResName)) {
-          return false
+          return "Modified manifest resource label detected."
         }
       }
 
       val pm = appCtx.packageManager
       val pmLabel = appInfo.loadLabel(pm).toString()
       if (!RuntimeVault.isAppNameDigestValid(pmLabel)) {
-        return false
+        return "Modified package label detected."
+      }
+
+      if (!isRobolectricHost()) {
+        val certSha = getSigningCertSha256(appCtx)
+        if (certSha.length != 64) {
+          return "Missing APK signing certificate."
+        }
+        if (!BuildConfig.DEBUG && certSha in KNOWN_PUBLIC_TEST_CERTS) {
+          return "Re-signed test certificate APK detected."
+        }
+        val cachedPinned = LocalVipVaultStore(appCtx).loadCachedGlobalConfig().pinnedCertHashes
+        if (!verifyPinnedSignature(appCtx, cachedPinned)) {
+          return "APK signature mismatch (re-signed clone detected)."
+        }
       }
 
       if (!verifyManifestComponents(pm, pkgName)) {
-        return false
+        return "Unauthorized manifest components detected."
       }
 
       if (!verifyMainActivityStructure()) {
-        return false
+        return "Modified MainActivity bytecode detected."
       }
 
       if (activity != null && !verifyActivityViewTree(activity)) {
-        return false
+        return "Injected UI overlay detected."
       }
 
       val bundle = RuntimeVault.resolveVerifiedBundle(appCtx, pmLabel, pkgName)
-      bundle != null &&
-        bundle.endpoints.size == 3 &&
-        bundle.sealedName.isNotEmpty() &&
-        bundle.sealedSecret.isNotEmpty()
+      if (
+        bundle == null ||
+        bundle.endpoints.size != 3 ||
+        bundle.sealedName.isEmpty() ||
+        bundle.sealedVipName.isEmpty()
+      ) {
+        return "Runtime vault signature verification failed."
+      }
+      null
     } catch (_: Throwable) {
-      false
+      "Integrity verification failed."
     }
+  }
+
+  fun verify(context: Context, activity: Activity? = null): Boolean {
+    return verifyWithReason(context, activity) == null
   }
 
   @Suppress("DEPRECATION")
@@ -194,36 +367,80 @@ object IntegrityGuard {
   }
 
   fun verifyOrExit(context: Context, activity: Activity? = null): Boolean {
-    if (verify(context, activity)) {
+    val failReason = verifyWithReason(context, activity)
+    if (failReason == null) {
       return true
     }
-    terminateTamperedApp(context, activity)
+    triggerPermanentCrackBlock(context, failReason)
     return false
   }
 
-  private fun terminateTamperedApp(context: Context, activity: Activity?) {
+  fun triggerPermanentCrackBlock(context: Context, reason: String) {
+    val appCtx = context.applicationContext
+    val cleanReason = reason.trim().ifBlank {
+      "Unauthorized modification or crack attempt detected."
+    }.take(180)
     try {
+      if (!isTamperLocked(appCtx)) {
+        val marker = "LOCKED|$cleanReason|${System.currentTimeMillis()}".toByteArray(Charsets.UTF_8)
+        HardwareCryptoVault.writeSealedBytes(
+          context = appCtx,
+          slotFileName = SLOT_TAMPER_LOCK,
+          aadString = tamperAad(appCtx),
+          plainBytes = marker,
+        )
+        marker.fill(0)
+      }
+    } catch (_: Throwable) {
+    }
+    try {
+      HardwareCryptoVault.deleteSlot(appCtx, "g_s4.bin")
+      HardwareCryptoVault.deleteSlot(appCtx, "v_s4.bin")
+      HardwareCryptoVault.deleteSlot(appCtx, "f_s4.bin")
+      com.example.firebase.VipAndPresenceRepository.invalidateRamVaultSecretCache()
+      PythonRuntimeManager.setVipAccessGrant(false, 0L, 0L)
       PythonRuntimeManager.requestStopFromBridgeOnly()
-      PythonRuntimeManager.cleanupWorkspaceExceptAccounts(context.applicationContext)
+      PythonRuntimeManager.cleanupWorkspaceExceptAccounts(appCtx)
     } catch (_: Throwable) {
     }
     try {
-      context.applicationContext.stopService(
-        Intent(context.applicationContext, PythonRunnerService::class.java),
-      )
+      appCtx.stopService(Intent(appCtx, PythonRunnerService::class.java))
     } catch (_: Throwable) {
     }
+    postCrackBlockNotification(appCtx)
+    _permanentLockReason.value = cleanReason
+  }
+
+  private fun postCrackBlockNotification(appCtx: Context) {
+    if (crackNotifSentInProcess) return
+    crackNotifSentInProcess = true
     try {
-      activity?.finishAndRemoveTask()
-      activity?.finishAffinity()
-    } catch (_: Throwable) {
-    }
-    try {
-      Process.killProcess(Process.myPid())
-    } catch (_: Throwable) {
-    }
-    try {
-      exitProcess(0)
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+        val perm = ContextCompat.checkSelfPermission(appCtx, android.Manifest.permission.POST_NOTIFICATIONS)
+        if (perm != PackageManager.PERMISSION_GRANTED) return
+      }
+      val nm = appCtx.getSystemService(NotificationManager::class.java) ?: return
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+        val channel = NotificationChannel(
+          TAMPER_NOTIF_CHANNEL_ID,
+          "Security Alert",
+          NotificationManager.IMPORTANCE_HIGH,
+        ).apply {
+          description = "Permanent security lock notifications"
+        }
+        nm.createNotificationChannel(channel)
+      }
+      val title = appCtx.getString(R.string.crack_lock_title)
+      val body = appCtx.getString(R.string.crack_lock_message)
+      val notif = NotificationCompat.Builder(appCtx, TAMPER_NOTIF_CHANNEL_ID)
+        .setSmallIcon(R.mipmap.ic_launcher)
+        .setContentTitle(title)
+        .setContentText(body)
+        .setStyle(NotificationCompat.BigTextStyle().bigText(body))
+        .setPriority(NotificationCompat.PRIORITY_HIGH)
+        .setAutoCancel(false)
+        .build()
+      nm.notify(TAMPER_NOTIF_ID, notif)
     } catch (_: Throwable) {
     }
   }

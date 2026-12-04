@@ -619,6 +619,20 @@ class VipAndPresenceRepository(
         emptyList()
       }
 
+      val oldSecretsData = if (HEX64_REGEX.matches(oldListToken)) {
+        try {
+          db.collection(COL_ADMIN_SPACES).document(oldListToken)
+            .collection("vault").document("secrets")
+            .get(Source.SERVER).await()
+            .takeIf { it.exists() }
+            ?.data
+        } catch (_: Exception) {
+          null
+        }
+      } else {
+        null
+      }
+
       val batch = db.batch()
       if (hadSessionDoc) {
         batch.set(
@@ -689,7 +703,7 @@ class VipAndPresenceRepository(
 
       batch.commit().await()
 
-      if (oldKeyIds.isNotEmpty() || oldBlockedIds.isNotEmpty()) {
+      if (oldKeyIds.isNotEmpty() || oldBlockedIds.isNotEmpty() || oldSecretsData != null) {
         try {
           val migBatch = db.batch()
           oldKeyIds.take(200).forEach { kid ->
@@ -702,6 +716,20 @@ class VipAndPresenceRepository(
             migBatch.set(
               db.collection(COL_ADMIN_SPACES).document(newListToken).collection("blocked").document(bid),
               mapOf("deviceId" to bid, "createdAt" to FieldValue.serverTimestamp()),
+            )
+          }
+          if (oldSecretsData != null) {
+            val secCopy = mutableMapOf<String, Any>(
+              "freeEnc" to (oldSecretsData["freeEnc"] as? String).orEmpty(),
+              "vipEnc" to (oldSecretsData["vipEnc"] as? String).orEmpty(),
+              "vipSlotToken" to (oldSecretsData["vipSlotToken"] as? String).orEmpty(),
+              "freeVaultVersion" to ((oldSecretsData["freeVaultVersion"] as? Number)?.toLong() ?: 0L),
+              "vipVaultVersion" to ((oldSecretsData["vipVaultVersion"] as? Number)?.toLong() ?: 0L),
+              "updatedAt" to FieldValue.serverTimestamp(),
+            )
+            migBatch.set(
+              db.collection(COL_ADMIN_SPACES).document(newListToken).collection("vault").document("secrets"),
+              secCopy,
             )
           }
           migBatch.commit().await()
@@ -882,11 +910,12 @@ class VipAndPresenceRepository(
   suspend fun verifyVipAccessOnlineOnce(
     deviceId: String,
     deviceName: String,
+    forceBlockedCheck: Boolean = true,
   ): Result<VipAccessState> {
     val isGoogleAdmin = checkIsGoogleAdmin()
     val isAdmin = isGoogleAdmin || verifyOnlineAdminSessionValid()
     val adminEmail = if (isAdmin) currentAdminEmail() else ""
-    val (rawBlocked, blockReason) = checkBlockedStatusOnce(deviceId, force = true)
+    val (rawBlocked, blockReason) = checkBlockedStatusOnce(deviceId, force = forceBlockedCheck)
     val isBlocked = rawBlocked && !isAdmin
 
     val localGrant = vaultStore.loadValidVipGrant(deviceId)
@@ -920,7 +949,8 @@ class VipAndPresenceRepository(
 
     val keyPath = "$COL_VIP_KEYS/${localGrant.keyId}"
     return try {
-      val keySnap = db.collection(COL_VIP_KEYS).document(localGrant.keyId).get(Source.SERVER).await()
+      val keyRef = db.collection(COL_VIP_KEYS).document(localGrant.keyId)
+      val keySnap = keyRef.get(Source.SERVER).await()
       if (!keySnap.exists()) {
         vaultStore.clearVipGrant()
         return Result.success(
@@ -951,17 +981,99 @@ class VipAndPresenceRepository(
           ),
         )
       }
+
+      val rawHours = if (keyRecord.durationHours > 0L) {
+        keyRecord.durationHours
+      } else {
+        keyRecord.durationDays.toLong() * 24L
+      }
+      if (rawHours !in 1L..LocalVipVaultStore.MAX_VIP_HOURS) {
+        vaultStore.clearVipGrant()
+        return Result.success(
+          VipAccessState(
+            vipActive = false,
+            isAdmin = isAdmin,
+            isGoogleAdmin = isGoogleAdmin,
+            adminEmail = adminEmail,
+            deviceShieldId = deviceId,
+            deviceName = deviceName,
+          ),
+        )
+      }
+
+      val redemptionRef = keyRef.collection("redemptions").document(deviceId)
+      var hasServerRedemption = false
+      var redeemedMs = localGrant.redeemedAtMs
+
+      val redSnap = try {
+        redemptionRef.get(Source.SERVER).await()
+      } catch (e: FirebaseFirestoreException) {
+        if (e.code == FirebaseFirestoreException.Code.NOT_FOUND) null else throw e
+      }
+      if (redSnap != null && redSnap.exists()) {
+        hasServerRedemption = true
+        redeemedMs = redSnap.getTimestamp("redeemedAt")?.toDate()?.time ?: redeemedMs
+      } else if (keyRecord.effectiveMaxUsers == 1 && keyRecord.usedByDeviceId == deviceId) {
+        // Legacy single-device key before redemptions subcollection existed
+        hasServerRedemption = true
+        redeemedMs = keyRecord.redeemedAt?.toDate()?.time ?: redeemedMs
+      }
+
+      if (!hasServerRedemption || redeemedMs <= 0L) {
+        vaultStore.clearVipGrant()
+        return Result.success(
+          VipAccessState(
+            vipActive = false,
+            isAdmin = isAdmin,
+            isGoogleAdmin = isGoogleAdmin,
+            adminEmail = adminEmail,
+            deviceShieldId = deviceId,
+            deviceName = deviceName,
+          ),
+        )
+      }
+
+      val nowWall = System.currentTimeMillis()
+      val nowElapsed = SystemClock.elapsedRealtime()
+      val freshOffsetMs = localGrant.serverClockOffsetMs
+      val wallEstimate = nowWall + freshOffsetMs
+      val monotonicEstimate = if (
+        localGrant.anchorServerMs > 0L &&
+        localGrant.anchorElapsedMs > 0L &&
+        nowElapsed >= localGrant.anchorElapsedMs
+      ) {
+        localGrant.anchorServerMs + (nowElapsed - localGrant.anchorElapsedMs)
+      } else {
+        0L
+      }
+      val effectiveServerNow = maxOf(wallEstimate, monotonicEstimate)
       val durationHours = computeKeyDurationHours(keyRecord)
-      val expiresAtMs = localGrant.redeemedAtMs + durationHours * 3_600_000L
+      val expiresAtMs = redeemedMs + durationHours * 3_600_000L
+      if (effectiveServerNow + 300_000L < redeemedMs || effectiveServerNow >= expiresAtMs) {
+        vaultStore.clearVipGrant()
+        return Result.success(
+          VipAccessState(
+            vipActive = false,
+            isAdmin = isAdmin,
+            isGoogleAdmin = isGoogleAdmin,
+            adminEmail = adminEmail,
+            deviceShieldId = deviceId,
+            deviceName = deviceName,
+          ),
+        )
+      }
+
+      val freshAnchorServerMs = maxOf(localGrant.anchorServerMs, effectiveServerNow)
+
       val updatedGrant = vaultStore.saveVipGrant(
         deviceId = deviceId,
         keyId = localGrant.keyId,
-        redeemedAtMs = localGrant.redeemedAtMs,
+        redeemedAtMs = redeemedMs,
         expiresAtMs = expiresAtMs,
         durationHours = durationHours,
-        serverClockOffsetMs = localGrant.serverClockOffsetMs,
-        anchorServerMs = localGrant.anchorServerMs,
-        anchorElapsedMs = localGrant.anchorElapsedMs,
+        serverClockOffsetMs = freshOffsetMs,
+        anchorServerMs = freshAnchorServerMs,
+        anchorElapsedMs = nowElapsed,
       )
       val remainingSec = computeRemainingSeconds(updatedGrant)
       if (remainingSec <= 0L) {
@@ -992,6 +1104,8 @@ class VipAndPresenceRepository(
             serverClockOffsetMs = updatedGrant.serverClockOffsetMs,
             anchorServerMs = updatedGrant.anchorServerMs,
             anchorElapsedMs = updatedGrant.anchorElapsedMs,
+            vipSlotToken = keyRecord.vipSlotToken,
+            vipVaultVersion = keyRecord.vipVaultVersion,
           ),
         )
       }
@@ -1010,6 +1124,7 @@ class VipAndPresenceRepository(
   }
 
   fun clearLocalVipGrant() {
+    invalidateRamVaultSecretCache()
     vaultStore.clearVipGrant()
   }
 
@@ -1108,28 +1223,39 @@ class VipAndPresenceRepository(
         }
       }.await()
 
+      var serverNowMs = 0L
       val redeemedMs: Long = if (isNewClaim || existingRedeemedMs <= 0L) {
         val verifiedRedemption = try {
           redemptionRef.get(Source.SERVER).await()
         } catch (_: Exception) {
           null
         }
-        (verifiedRedemption?.getTimestamp("redeemedAt") ?: Timestamp.now()).toDate().time
+        val ts = (verifiedRedemption?.getTimestamp("redeemedAt") ?: Timestamp.now()).toDate().time
+        serverNowMs = verifiedRedemption?.getTimestamp("updatedAt")?.toDate()?.time ?: ts
+        ts
       } else {
+        try {
+          redemptionRef.update("updatedAt", FieldValue.serverTimestamp()).await()
+          val refreshed = redemptionRef.get(Source.SERVER).await()
+          serverNowMs = refreshed.getTimestamp("updatedAt")?.toDate()?.time ?: 0L
+        } catch (_: Exception) {
+        }
         existingRedeemedMs
       }
 
       val expiresMs = redeemedMs + durationHours * 3_600_000L
       val nowElapsed = SystemClock.elapsedRealtime()
-      val serverOffsetMs = if (isNewClaim) (redeemedMs - System.currentTimeMillis()) else 0L
-      val anchorServerMs = if (isNewClaim) redeemedMs else System.currentTimeMillis()
-      val remainingSec = ((expiresMs - (System.currentTimeMillis() + serverOffsetMs)) / 1000L).coerceAtLeast(0L)
+      val effectiveServerNow = if (serverNowMs > 0L) serverNowMs else System.currentTimeMillis()
+      val serverOffsetMs = if (serverNowMs > 0L) (serverNowMs - System.currentTimeMillis()) else 0L
+      val anchorServerMs = effectiveServerNow
+      val remainingSec = ((expiresMs - effectiveServerNow) / 1000L).coerceAtLeast(0L)
 
-      if (redeemedMs <= 0L || remainingSec <= 0L) {
+      if (redeemedMs <= 0L || effectiveServerNow + 300_000L < redeemedMs || remainingSec <= 0L) {
         vaultStore.clearVipGrant()
         return Result.failure(VipActivationFailure.KeyExpired("This VIP key has expired."))
       }
 
+      invalidateRamVaultSecretCache()
       val saved = vaultStore.saveVipGrant(
         deviceId = deviceId,
         keyId = cleanKey,
@@ -1406,6 +1532,7 @@ class VipAndPresenceRepository(
     val docPath = "$COL_VIP_KEYS/$keyId"
 
     return try {
+      val (vipSlotToken, vipVaultVersion) = resolveCurrentVipSlotMeta()
       val batch = db.batch()
       val payload = mutableMapOf<String, Any>(
         "active" to true,
@@ -1419,6 +1546,10 @@ class VipAndPresenceRepository(
         "createdAt" to FieldValue.serverTimestamp(),
         "updatedAt" to FieldValue.serverTimestamp(),
       )
+      if (HEX64_REGEX.matches(vipSlotToken) && vipVaultVersion >= 1L) {
+        payload["vipSlotToken"] = vipSlotToken
+        payload["vipVaultVersion"] = vipVaultVersion
+      }
       appendAdminOpIfNeeded(batch, "CREATE_KEY", payload)
       batch.set(db.collection(COL_VIP_KEYS).document(keyId), payload)
       cachedOnlineSession?.listToken?.takeIf { HEX64_REGEX.matches(it) }?.let { token ->
@@ -1581,6 +1712,7 @@ class VipAndPresenceRepository(
           ),
         )
       }
+      val (vipSlotToken, vipVaultVersion) = resolveCurrentVipSlotMeta()
       val token = cachedOnlineSession?.listToken.orEmpty()
       val created = mutableListOf<String>()
       repeat(safeCount) {
@@ -1598,6 +1730,10 @@ class VipAndPresenceRepository(
           "createdAt" to FieldValue.serverTimestamp(),
           "updatedAt" to FieldValue.serverTimestamp(),
         )
+        if (HEX64_REGEX.matches(vipSlotToken) && vipVaultVersion >= 1L) {
+          payload["vipSlotToken"] = vipSlotToken
+          payload["vipVaultVersion"] = vipVaultVersion
+        }
         if (sharedOpId != null) {
           payload["lastOpId"] = sharedOpId
         }
@@ -1722,6 +1858,11 @@ class VipAndPresenceRepository(
     val validSpacing = setOf("COMPACT", "NORMAL", "RELAXED")
     val safeSpacing = config.terminalLineSpacing.uppercase().takeIf { it in validSpacing } ?: "NORMAL"
 
+    val existingCached = vaultStore.loadCachedGlobalConfig()
+    val safeFreeVer = maxOf(config.freeVaultVersion, existingCached.freeVaultVersion).coerceAtLeast(0L)
+    val safeVipVer = maxOf(config.vipVaultVersion, existingCached.vipVaultVersion).coerceAtLeast(0L)
+    val safePinned = normalizePinnedCertHashesCsv(config.pinnedCertHashes)
+
     val normalizedConfig = config.copy(
       maintenanceMessage = config.maintenanceMessage.trim().take(200),
       forceUpdateTitle = config.forceUpdateTitle.trim().take(80),
@@ -1741,49 +1882,15 @@ class VipAndPresenceRepository(
       macro1Command = config.macro1Command.trim().ifBlank { "1" }.take(64),
       macro2Label = config.macro2Label.trim().ifBlank { "Input 2" }.take(24),
       macro2Command = config.macro2Command.trim().ifBlank { "2" }.take(64),
+      freeVaultVersion = safeFreeVer,
+      vipVaultVersion = safeVipVer,
+      pinnedCertHashes = safePinned,
     )
 
     val docPath = "$COL_APP_CONFIG/global"
     return try {
       val batch = db.batch()
-      val payload = mutableMapOf<String, Any>(
-        "maintenanceMode" to normalizedConfig.maintenanceMode,
-        "maintenanceMessage" to normalizedConfig.maintenanceMessage,
-        "vipOnlyLaunch" to normalizedConfig.vipOnlyLaunch,
-        "terminalInputLocked" to normalizedConfig.terminalInputLocked,
-        "blockNewRedemptions" to normalizedConfig.blockNewRedemptions,
-        "allowDismissUpdate" to normalizedConfig.allowDismissUpdate,
-        "forceUpdateTitle" to normalizedConfig.forceUpdateTitle,
-        "announcement" to normalizedConfig.announcement,
-        "bannerAccent" to normalizedConfig.bannerAccent,
-        "forceUpdateUrl" to normalizedConfig.forceUpdateUrl,
-        "supportUrl" to normalizedConfig.supportUrl,
-        "channelUrl" to normalizedConfig.channelUrl,
-        "appTitleOverride" to normalizedConfig.appTitleOverride,
-        "appSubtitleOverride" to normalizedConfig.appSubtitleOverride,
-        "terminalFontSizeSp" to normalizedConfig.terminalFontSizeSp,
-        "maxTerminalLines" to normalizedConfig.maxTerminalLines,
-        "terminalLineSpacing" to normalizedConfig.terminalLineSpacing,
-        "showLineNumbers" to normalizedConfig.showLineNumbers,
-        "terminalWordWrap" to normalizedConfig.terminalWordWrap,
-        "showCopyLogBtn" to normalizedConfig.showCopyLogBtn,
-        "confirmDeleteAccount" to normalizedConfig.confirmDeleteAccount,
-        "lightingMode" to normalizedConfig.lightingMode,
-        "vipWingsEnabled" to normalizedConfig.vipWingsEnabled,
-        "vipWelcomeNote" to normalizedConfig.vipWelcomeNote,
-        "macro1Label" to normalizedConfig.macro1Label,
-        "macro1Command" to normalizedConfig.macro1Command,
-        "macro2Label" to normalizedConfig.macro2Label,
-        "macro2Command" to normalizedConfig.macro2Command,
-        "showLiveCounter" to normalizedConfig.showLiveCounter,
-        "allowFloatingWindow" to normalizedConfig.allowFloatingWindow,
-        "showQuickMacros" to normalizedConfig.showQuickMacros,
-        "showDeleteAccountBtn" to normalizedConfig.showDeleteAccountBtn,
-        "autoScrollTerminal" to normalizedConfig.autoScrollTerminal,
-        "autoClearOnRestart" to normalizedConfig.autoClearOnRestart,
-        "compactHeaderMode" to normalizedConfig.compactHeaderMode,
-        "updatedAt" to FieldValue.serverTimestamp(),
-      )
+      val payload = buildConfigPayloadMap(normalizedConfig)
       appendAdminOpIfNeeded(batch, "UPDATE_CONFIG", payload)
       batch.set(db.collection(COL_APP_CONFIG).document("global"), payload)
       batch.commit().await()
@@ -1797,8 +1904,514 @@ class VipAndPresenceRepository(
     }
   }
 
+  private fun buildConfigPayloadMap(normalizedConfig: GlobalAppConfigRecord): MutableMap<String, Any> {
+    return mutableMapOf(
+      "maintenanceMode" to normalizedConfig.maintenanceMode,
+      "maintenanceMessage" to normalizedConfig.maintenanceMessage,
+      "vipOnlyLaunch" to normalizedConfig.vipOnlyLaunch,
+      "terminalInputLocked" to normalizedConfig.terminalInputLocked,
+      "blockNewRedemptions" to normalizedConfig.blockNewRedemptions,
+      "allowDismissUpdate" to normalizedConfig.allowDismissUpdate,
+      "forceUpdateTitle" to normalizedConfig.forceUpdateTitle,
+      "announcement" to normalizedConfig.announcement,
+      "bannerAccent" to normalizedConfig.bannerAccent,
+      "forceUpdateUrl" to normalizedConfig.forceUpdateUrl,
+      "supportUrl" to normalizedConfig.supportUrl,
+      "channelUrl" to normalizedConfig.channelUrl,
+      "appTitleOverride" to normalizedConfig.appTitleOverride,
+      "appSubtitleOverride" to normalizedConfig.appSubtitleOverride,
+      "terminalFontSizeSp" to normalizedConfig.terminalFontSizeSp,
+      "maxTerminalLines" to normalizedConfig.maxTerminalLines,
+      "terminalLineSpacing" to normalizedConfig.terminalLineSpacing,
+      "showLineNumbers" to normalizedConfig.showLineNumbers,
+      "terminalWordWrap" to normalizedConfig.terminalWordWrap,
+      "showCopyLogBtn" to normalizedConfig.showCopyLogBtn,
+      "confirmDeleteAccount" to normalizedConfig.confirmDeleteAccount,
+      "lightingMode" to normalizedConfig.lightingMode,
+      "vipWingsEnabled" to normalizedConfig.vipWingsEnabled,
+      "vipWelcomeNote" to normalizedConfig.vipWelcomeNote,
+      "macro1Label" to normalizedConfig.macro1Label,
+      "macro1Command" to normalizedConfig.macro1Command,
+      "macro2Label" to normalizedConfig.macro2Label,
+      "macro2Command" to normalizedConfig.macro2Command,
+      "showLiveCounter" to normalizedConfig.showLiveCounter,
+      "allowFloatingWindow" to normalizedConfig.allowFloatingWindow,
+      "showQuickMacros" to normalizedConfig.showQuickMacros,
+      "showDeleteAccountBtn" to normalizedConfig.showDeleteAccountBtn,
+      "autoScrollTerminal" to normalizedConfig.autoScrollTerminal,
+      "autoClearOnRestart" to normalizedConfig.autoClearOnRestart,
+      "compactHeaderMode" to normalizedConfig.compactHeaderMode,
+      "freeVaultVersion" to normalizedConfig.freeVaultVersion,
+      "vipVaultVersion" to normalizedConfig.vipVaultVersion,
+      "pinnedCertHashes" to normalizePinnedCertHashesCsv(normalizedConfig.pinnedCertHashes),
+      "updatedAt" to FieldValue.serverTimestamp(),
+    )
+  }
+
   suspend fun resetGlobalAppConfigToDefaults(): Result<Unit> {
-    return updateGlobalAppConfig(GlobalAppConfigRecord())
+    val cur = loadCachedGlobalConfig()
+    return updateGlobalAppConfig(
+      GlobalAppConfigRecord(
+        freeVaultVersion = cur.freeVaultVersion,
+        vipVaultVersion = cur.vipVaultVersion,
+        pinnedCertHashes = cur.pinnedCertHashes,
+      ),
+    )
+  }
+
+  suspend fun updatePinnedCertHashes(
+    rawCsv: String,
+    currentConfig: GlobalAppConfigRecord,
+  ): Result<GlobalAppConfigRecord> {
+    val cleanPinned = normalizePinnedCertHashesCsv(rawCsv)
+    if (rawCsv.trim().isNotEmpty() && cleanPinned.isEmpty()) {
+      return Result.failure(IllegalArgumentException("Invalid SHA-256 certificate hash format."))
+    }
+    val updated = currentConfig.copy(pinnedCertHashes = cleanPinned)
+    return updateGlobalAppConfig(updated).map { loadCachedGlobalConfig() }
+  }
+
+  // --- Runtime Archive Secret Vault (Admin Managed + Hardware Sealed On-Device) ---
+
+  private suspend fun resolveEffectiveAdminListToken(): String {
+    cachedOnlineSession?.listToken?.takeIf { HEX64_REGEX.matches(it) }?.let { return it }
+    if (!checkIsGoogleAdmin()) return ""
+    return try {
+      val credSnap = db.collection(COL_ADMIN_VAULT).document("credentials").get(Source.SERVER).await()
+      credSnap.getString("listToken").orEmpty().takeIf { HEX64_REGEX.matches(it) }.orEmpty()
+    } catch (_: Exception) {
+      ""
+    }
+  }
+
+  private suspend fun fetchAdminVaultSecretsDoc(listToken: String, isGoogle: Boolean): DocumentSnapshot? {
+    if (HEX64_REGEX.matches(listToken)) {
+      try {
+        val snap = db.collection(COL_ADMIN_SPACES).document(listToken)
+          .collection("vault").document("secrets")
+          .get(Source.SERVER).await()
+        if (snap.exists()) return snap
+      } catch (e: CancellationException) {
+        throw e
+      } catch (_: Exception) {
+      }
+    }
+    if (isGoogle) {
+      try {
+        val snap = db.collection(COL_ADMIN_VAULT).document("runtime_secrets")
+          .get(Source.SERVER).await()
+        if (snap.exists()) return snap
+      } catch (e: CancellationException) {
+        throw e
+      } catch (_: Exception) {
+      }
+    }
+    return null
+  }
+
+  private suspend fun resolveCurrentVipSlotMeta(): Pair<String, Long> {
+    val isGoogle = checkIsGoogleAdmin()
+    val listToken = resolveEffectiveAdminListToken()
+    val doc = fetchAdminVaultSecretsDoc(listToken, isGoogle) ?: return "" to 0L
+    val slotToken = doc.getString("vipSlotToken").orEmpty().takeIf { HEX64_REGEX.matches(it) }.orEmpty()
+    val vipVer = (doc.getLong("vipVaultVersion") ?: 0L).coerceAtLeast(0L)
+    return slotToken to vipVer
+  }
+
+  suspend fun loadAdminRuntimeVaultSecrets(): Result<AdminVaultSecretsStatus> {
+    if (!IntegrityGuard.verifyOrExit(appContext)) {
+      return Result.failure(SecurityException("Integrity verification failed."))
+    }
+    return try {
+      val isGoogle = checkIsGoogleAdmin()
+      val listToken = resolveEffectiveAdminListToken()
+      val cfg = try {
+        fetchGlobalConfigOnce(force = true)
+      } catch (_: Exception) {
+        loadCachedGlobalConfig()
+      }
+      val secSnap = fetchAdminVaultSecretsDoc(listToken, isGoogle)
+      if (secSnap == null || !secSnap.exists()) {
+        return Result.success(
+          AdminVaultSecretsStatus(
+            freeVaultVersion = cfg.freeVaultVersion,
+            vipVaultVersion = cfg.vipVaultVersion,
+          ),
+        )
+      }
+      val freeEnc = secSnap.getString("freeEnc").orEmpty()
+      val vipEnc = secSnap.getString("vipEnc").orEmpty()
+      val vipSlotToken = secSnap.getString("vipSlotToken").orEmpty()
+      val docFreeVer = (secSnap.getLong("freeVaultVersion") ?: cfg.freeVaultVersion).coerceAtLeast(0L)
+      val docVipVer = (secSnap.getLong("vipVaultVersion") ?: cfg.vipVaultVersion).coerceAtLeast(0L)
+
+      val freePlain = if (freeEnc.isNotBlank() && docFreeVer >= 1L) {
+        RuntimeVault.unsealArchiveSecretFromServer(appContext, "free_slot", "ADMIN_FREE", docFreeVer, freeEnc).orEmpty()
+      } else {
+        ""
+      }
+      val vipPlain = if (vipEnc.isNotBlank() && docVipVer >= 1L) {
+        RuntimeVault.unsealArchiveSecretFromServer(appContext, "vip_admin", "ADMIN_VIP", docVipVer, vipEnc).orEmpty()
+      } else {
+        ""
+      }
+      Result.success(
+        AdminVaultSecretsStatus(
+          hasFreePassword = freePlain.isNotEmpty(),
+          hasVipPassword = vipPlain.isNotEmpty(),
+          freePassword = freePlain,
+          vipPassword = vipPlain,
+          vipSlotToken = vipSlotToken,
+          freeVaultVersion = maxOf(cfg.freeVaultVersion, docFreeVer),
+          vipVaultVersion = maxOf(cfg.vipVaultVersion, docVipVer),
+        ),
+      )
+    } catch (e: CancellationException) {
+      throw e
+    } catch (e: Exception) {
+      Result.failure(e)
+    }
+  }
+
+  suspend fun saveAdminRuntimeVaultPasswords(
+    freePassword: String,
+    vipPassword: String,
+    currentConfig: GlobalAppConfigRecord,
+  ): Result<AdminVaultSecretsStatus> {
+    if (!IntegrityGuard.verifyOrExit(appContext)) {
+      return Result.failure(SecurityException("Integrity verification failed."))
+    }
+    val cleanFree = freePassword.trim()
+    val cleanVip = vipPassword.trim()
+    if (cleanFree.isEmpty() || cleanVip.isEmpty()) {
+      return Result.failure(IllegalArgumentException("Both File 1 (Free) and File 2 (VIP) passwords are required."))
+    }
+    if (cleanFree.length > 256 || cleanVip.length > 256) {
+      return Result.failure(IllegalArgumentException("Archive passwords must be 256 characters or less."))
+    }
+
+    return try {
+      val isGoogle = checkIsGoogleAdmin()
+      val listToken = resolveEffectiveAdminListToken()
+      if (!isGoogle && !HEX64_REGEX.matches(listToken)) {
+        return Result.failure(IllegalStateException("Admin session required."))
+      }
+
+      val latestCfg = try {
+        fetchGlobalConfigOnce(force = true)
+      } catch (_: Exception) {
+        currentConfig
+      }
+      val existingSecretsSnap = fetchAdminVaultSecretsDoc(listToken, isGoogle)
+      val oldVipSlotToken = existingSecretsSnap?.getString("vipSlotToken").orEmpty()
+      val existingFreeVer = (existingSecretsSnap?.getLong("freeVaultVersion") ?: 0L).coerceAtLeast(0L)
+      val existingVipVer = (existingSecretsSnap?.getLong("vipVaultVersion") ?: 0L).coerceAtLeast(0L)
+
+      val nextFreeVer = maxOf(latestCfg.freeVaultVersion, existingFreeVer) + 1L
+      val nextVipVer = maxOf(latestCfg.vipVaultVersion, existingVipVer) + 1L
+      val newVipToken = randomHex64()
+
+      val sealedFreeSlot = RuntimeVault.sealArchiveSecretForServer(
+        context = appContext,
+        slotId = "free_slot",
+        kind = "FREE",
+        vaultVersion = nextFreeVer,
+        plaintextSecret = cleanFree,
+      ) ?: return Result.failure(SecurityException("Failed to seal Free vault slot."))
+
+      val sealedVipSlot = RuntimeVault.sealArchiveSecretForServer(
+        context = appContext,
+        slotId = newVipToken,
+        kind = "VIP",
+        vaultVersion = nextVipVer,
+        plaintextSecret = cleanVip,
+      ) ?: return Result.failure(SecurityException("Failed to seal VIP vault slot."))
+
+      val sealedAdminFree = RuntimeVault.sealArchiveSecretForServer(
+        context = appContext,
+        slotId = "free_slot",
+        kind = "ADMIN_FREE",
+        vaultVersion = nextFreeVer,
+        plaintextSecret = cleanFree,
+      ) ?: return Result.failure(SecurityException("Failed to seal Admin Free copy."))
+
+      val sealedAdminVip = RuntimeVault.sealArchiveSecretForServer(
+        context = appContext,
+        slotId = "vip_admin",
+        kind = "ADMIN_VIP",
+        vaultVersion = nextVipVer,
+        plaintextSecret = cleanVip,
+      ) ?: return Result.failure(SecurityException("Failed to seal Admin VIP copy."))
+
+      val nextCfg = latestCfg.copy(
+        freeVaultVersion = nextFreeVer,
+        vipVaultVersion = nextVipVer,
+        pinnedCertHashes = normalizePinnedCertHashesCsv(
+          currentConfig.pinnedCertHashes.ifBlank { latestCfg.pinnedCertHashes },
+        ),
+      )
+
+      val batch = db.batch()
+      var sharedOpId: String? = null
+      if (!isGoogle) {
+        val session = cachedOnlineSession ?: return Result.failure(IllegalStateException("Admin session required."))
+        sharedOpId = randomHex64()
+        batch.set(
+          db.collection(COL_ADMIN_OPS).document(sharedOpId),
+          mapOf(
+            "opId" to sharedOpId,
+            "sessionId" to session.sessionId,
+            "action" to "UPDATE_RUNTIME_VAULT",
+            "createdAt" to FieldValue.serverTimestamp(),
+          ),
+        )
+      }
+
+      val freeSlotPayload = mutableMapOf<String, Any>(
+        "slotId" to "free_slot",
+        "kind" to "FREE",
+        "encryptedBlob" to sealedFreeSlot,
+        "vaultVersion" to nextFreeVer,
+        "updatedAt" to FieldValue.serverTimestamp(),
+      )
+      if (sharedOpId != null) freeSlotPayload["lastOpId"] = sharedOpId
+      batch.set(db.collection(COL_RUNTIME_VAULT).document("free_slot"), freeSlotPayload)
+
+      val vipSlotPayload = mutableMapOf<String, Any>(
+        "slotId" to newVipToken,
+        "kind" to "VIP",
+        "encryptedBlob" to sealedVipSlot,
+        "vaultVersion" to nextVipVer,
+        "updatedAt" to FieldValue.serverTimestamp(),
+      )
+      if (sharedOpId != null) vipSlotPayload["lastOpId"] = sharedOpId
+      batch.set(db.collection(COL_RUNTIME_VAULT).document(newVipToken), vipSlotPayload)
+
+      if (HEX64_REGEX.matches(oldVipSlotToken) && oldVipSlotToken != newVipToken) {
+        batch.delete(db.collection(COL_RUNTIME_VAULT).document(oldVipSlotToken))
+      }
+
+      val cfgPayload = buildConfigPayloadMap(nextCfg)
+      if (sharedOpId != null) cfgPayload["lastOpId"] = sharedOpId
+      batch.set(db.collection(COL_APP_CONFIG).document("global"), cfgPayload)
+
+      val adminSecretsPayload = mapOf(
+        "freeEnc" to sealedAdminFree,
+        "vipEnc" to sealedAdminVip,
+        "vipSlotToken" to newVipToken,
+        "freeVaultVersion" to nextFreeVer,
+        "vipVaultVersion" to nextVipVer,
+        "updatedAt" to FieldValue.serverTimestamp(),
+      )
+      if (HEX64_REGEX.matches(listToken)) {
+        batch.set(
+          db.collection(COL_ADMIN_SPACES).document(listToken).collection("vault").document("secrets"),
+          adminSecretsPayload,
+        )
+      }
+      if (isGoogle) {
+        batch.set(
+          db.collection(COL_ADMIN_VAULT).document("runtime_secrets"),
+          adminSecretsPayload,
+        )
+      }
+
+      batch.commit().await()
+      vaultStore.saveGlobalConfig(nextCfg)
+
+      // Propagate new VIP vault slot token & version to active VIP keys
+      val activeKeys = try {
+        fetchAdminVipKeysOnce(isGoogle).filter { !it.deleted }
+      } catch (_: Exception) {
+        emptyList()
+      }
+      if (activeKeys.isNotEmpty()) {
+        val chunks = activeKeys.chunked(400)
+        chunks.forEach { chunk ->
+          val kBatch = db.batch()
+          var chunkOpId: String? = null
+          if (!isGoogle) {
+            val session = cachedOnlineSession ?: return@forEach
+            chunkOpId = randomHex64()
+            kBatch.set(
+              db.collection(COL_ADMIN_OPS).document(chunkOpId),
+              mapOf(
+                "opId" to chunkOpId,
+                "sessionId" to session.sessionId,
+                "action" to "UPDATE_RUNTIME_VAULT",
+                "createdAt" to FieldValue.serverTimestamp(),
+              ),
+            )
+          }
+          chunk.forEach { keyRec ->
+            val keyUpdate = mutableMapOf<String, Any>(
+              "vipSlotToken" to newVipToken,
+              "vipVaultVersion" to nextVipVer,
+              "updatedAt" to FieldValue.serverTimestamp(),
+            )
+            if (chunkOpId != null) keyUpdate["lastOpId"] = chunkOpId
+            kBatch.update(db.collection(COL_VIP_KEYS).document(keyRec.id), keyUpdate)
+          }
+          kBatch.commit().await()
+        }
+      }
+
+      invalidateRamVaultSecretCache()
+      val status = AdminVaultSecretsStatus(
+        hasFreePassword = true,
+        hasVipPassword = true,
+        freePassword = cleanFree,
+        vipPassword = cleanVip,
+        vipSlotToken = newVipToken,
+        freeVaultVersion = nextFreeVer,
+        vipVaultVersion = nextVipVer,
+      )
+      Result.success(status)
+    } catch (e: CancellationException) {
+      throw e
+    } catch (e: Exception) {
+      handleFirestoreError(e, OperationType.WRITE, "$COL_RUNTIME_VAULT/vault")
+      Result.failure(e)
+    }
+  }
+
+  suspend fun resolveRuntimeArchiveSecret(
+    isVip: Boolean,
+    deviceId: String,
+    deviceName: String,
+  ): RuntimeSecretResolution {
+    if (!IntegrityGuard.verifyOrExit(appContext)) {
+      return RuntimeSecretResolution.SecurityBlocked("Integrity verification failed.")
+    }
+    vaultStore.purgeDeviceArchivePasswordCaches()
+
+    val config = try {
+      fetchGlobalConfigOnce(force = false)
+    } catch (e: CancellationException) {
+      throw e
+    } catch (_: Exception) {
+      loadCachedGlobalConfig()
+    }
+
+    if (!IntegrityGuard.verifyPinnedSignature(appContext, config.pinnedCertHashes)) {
+      IntegrityGuard.triggerPermanentCrackBlock(appContext, "Unauthorized APK signature detected.")
+      return RuntimeSecretResolution.SecurityBlocked("Unauthorized APK signature detected.")
+    }
+
+    val nowElapsed = SystemClock.elapsedRealtime()
+    val ramEntry = ramVaultSecretCache
+
+    if (!isVip) {
+      if (
+        ramEntry != null &&
+        !ramEntry.isVip &&
+        ramEntry.deviceId == deviceId &&
+        (nowElapsed - ramEntry.fetchedAtElapsedMs) in 0L..RAM_SECRET_TTL_MS &&
+        ramEntry.vaultVersion >= config.freeVaultVersion
+      ) {
+        return RuntimeSecretResolution.Success(ramEntry.secret)
+      }
+
+      return try {
+        val slotSnap = db.collection(COL_RUNTIME_VAULT).document("free_slot").get(Source.SERVER).await()
+        if (!slotSnap.exists()) {
+          return RuntimeSecretResolution.Missing(
+            "Free runtime password is not configured yet. Ask Admin to set it in Admin Panel → Security.",
+          )
+        }
+        val blob = slotSnap.getString("encryptedBlob").orEmpty()
+        val slotVer = (slotSnap.getLong("vaultVersion") ?: 0L).coerceAtLeast(1L)
+        val unsealed = RuntimeVault.unsealArchiveSecretFromServer(
+          context = appContext,
+          slotId = "free_slot",
+          kind = "FREE",
+          vaultVersion = slotVer,
+          encryptedBlobB64 = blob,
+        ) ?: return RuntimeSecretResolution.SecurityBlocked("Runtime vault verification failed.")
+
+        ramVaultSecretCache = RamVaultSecretEntry(
+          isVip = false,
+          deviceId = deviceId,
+          keyId = "",
+          vaultVersion = slotVer,
+          secret = unsealed,
+          fetchedAtElapsedMs = SystemClock.elapsedRealtime(),
+        )
+        RuntimeSecretResolution.Success(unsealed)
+      } catch (e: CancellationException) {
+        throw e
+      } catch (_: Exception) {
+        RuntimeSecretResolution.Missing("Internet connection required to verify runtime credentials.")
+      }
+    }
+
+    val localGrant = vaultStore.loadValidVipGrant(deviceId)
+    val (cachedBlocked, _) = vaultStore.loadCachedBlockedStatus()
+    if (
+      localGrant != null &&
+      !cachedBlocked &&
+      ramEntry != null &&
+      ramEntry.isVip &&
+      ramEntry.deviceId == deviceId &&
+      ramEntry.keyId == localGrant.keyId &&
+      (nowElapsed - ramEntry.fetchedAtElapsedMs) in 0L..RAM_SECRET_TTL_MS &&
+      ramEntry.vaultVersion >= config.vipVaultVersion &&
+      computeRemainingSeconds(localGrant) > 0L
+    ) {
+      return RuntimeSecretResolution.Success(ramEntry.secret)
+    }
+
+    // VIP launch: enforce server-verified active key + dynamic VIP slot (0 Firestore writes)
+    val verifyResult = verifyVipAccessOnlineOnce(deviceId, deviceName, forceBlockedCheck = false)
+    val verified = verifyResult.getOrElse {
+      return RuntimeSecretResolution.Missing("Internet connection required to verify VIP license.")
+    }
+    if (!verified.vipActive || verified.isBlocked) {
+      invalidateRamVaultSecretCache()
+      vaultStore.clearVipGrant()
+      return RuntimeSecretResolution.SecurityBlocked(
+        if (verified.isBlocked) "This device is blocked by Admin." else "VIP session expired or disabled by Admin.",
+      )
+    }
+
+    val vipSlotToken = verified.vipSlotToken
+    if (!HEX64_REGEX.matches(vipSlotToken)) {
+      return RuntimeSecretResolution.Missing(
+        "VIP runtime password is not configured yet. Ask Admin to save vault passwords in Admin Panel → Security.",
+      )
+    }
+
+    return try {
+      val slotSnap = db.collection(COL_RUNTIME_VAULT).document(vipSlotToken).get(Source.SERVER).await()
+      if (!slotSnap.exists()) {
+        return RuntimeSecretResolution.Missing(
+          "VIP runtime vault slot unavailable. Ask Admin to re-save vault passwords.",
+        )
+      }
+      val blob = slotSnap.getString("encryptedBlob").orEmpty()
+      val slotVer = (slotSnap.getLong("vaultVersion") ?: 0L).coerceAtLeast(1L)
+      val unsealed = RuntimeVault.unsealArchiveSecretFromServer(
+        context = appContext,
+        slotId = vipSlotToken,
+        kind = "VIP",
+        vaultVersion = slotVer,
+        encryptedBlobB64 = blob,
+      ) ?: return RuntimeSecretResolution.SecurityBlocked("VIP vault verification failed.")
+
+      ramVaultSecretCache = RamVaultSecretEntry(
+        isVip = true,
+        deviceId = deviceId,
+        keyId = verified.activeKey,
+        vaultVersion = slotVer,
+        secret = unsealed,
+        fetchedAtElapsedMs = SystemClock.elapsedRealtime(),
+      )
+      RuntimeSecretResolution.Success(unsealed)
+    } catch (e: CancellationException) {
+      throw e
+    } catch (_: Exception) {
+      RuntimeSecretResolution.Missing("Internet connection required to verify VIP runtime credentials.")
+    }
   }
 
   private fun generateRandomVipKey(rawPrefix: String = "ARIYAN"): String {
@@ -1832,6 +2445,7 @@ class VipAndPresenceRepository(
     private const val COL_ADMIN_SESSIONS = "v4_admin_sessions"
     private const val COL_ADMIN_OPS = "v4_admin_ops"
     private const val COL_ADMIN_SPACES = "v4_admin_spaces"
+    private const val COL_RUNTIME_VAULT = "v4_runtime_vault"
 
     private const val PREFS_NAME = "admin_session_prefs_v4"
     private const val KEY_SESSION_ID = "session_id"
@@ -1842,11 +2456,38 @@ class VipAndPresenceRepository(
     private const val KEY_LOCKOUT_BLOCKED = "admin_lockout_blocked"
     private const val KEY_LOCKOUT_REASON = "admin_lockout_reason"
 
+    private data class RamVaultSecretEntry(
+      val isVip: Boolean,
+      val deviceId: String,
+      val keyId: String,
+      val vaultVersion: Long,
+      val secret: String,
+      val fetchedAtElapsedMs: Long,
+    )
+
+    private const val RAM_SECRET_TTL_MS = 900_000L
+
+    @Volatile
+    private var ramVaultSecretCache: RamVaultSecretEntry? = null
+
+    fun invalidateRamVaultSecretCache() {
+      ramVaultSecretCache = null
+    }
+
     fun sanitizeHttpUrl(raw: String): String {
       val trimmed = raw.trim().take(500)
       if (trimmed.isEmpty()) return ""
       val lower = trimmed.lowercase()
       return if (lower.startsWith("https://") || lower.startsWith("http://")) trimmed else ""
+    }
+
+    fun normalizePinnedCertHashesCsv(raw: String): String {
+      return raw.split(',', ';', ' ', '\n')
+        .map { it.trim().lowercase() }
+        .filter { HEX64_REGEX.matches(it) }
+        .distinct()
+        .take(4)
+        .joinToString(",")
     }
   }
 }

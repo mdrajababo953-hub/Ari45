@@ -1,19 +1,26 @@
 package com.example.python
 
 import android.content.Context
+import android.util.Base64
 import java.security.MessageDigest
+import java.security.SecureRandom
+import javax.crypto.Cipher
+import javax.crypto.spec.GCMParameterSpec
+import javax.crypto.spec.SecretKeySpec
 
 internal class VerifiedRuntimeBundle(
   val endpoints: Array<String>,
   val sealedName: ByteArray,
-  val sealedSecret: ByteArray,
   val sealedVipName: ByteArray,
-  val sealedVipSecret: ByteArray,
 )
 
 internal object RuntimeVault {
   private const val LUT_ASSET_NAME = "cyber_lut.dat"
   private const val LUT_SIZE = 4096
+  private const val GCM_TAG_BITS = 128
+  private const val GCM_IV_LEN = 12
+
+  private val secureRandom = SecureRandom()
 
   private val SEED = byteArrayOf(
     0xE4.toByte(), 0x75.toByte(), 0xEB.toByte(), 0x3A.toByte(), 0x16.toByte(), 0x03.toByte(), 0xA8.toByte(), 0x38.toByte(),
@@ -114,18 +121,6 @@ internal object RuntimeVault {
     0x06.toByte(), 0xE7.toByte(), 0xA7.toByte(), 0x45.toByte(), 0xF1.toByte(), 0xCB.toByte(), 0x74.toByte(), 0x82.toByte(),
   )
 
-  private val SEALED_SLOT_B = byteArrayOf(
-    0x29.toByte(), 0x07.toByte(), 0xD1.toByte(), 0xB7.toByte(), 0x9B.toByte(), 0xD1.toByte(), 0xC6.toByte(), 0x8F.toByte(),
-    0xB8.toByte(), 0xD6.toByte(), 0xE6.toByte(), 0x1F.toByte(),
-  )
-
-  private val HASH_SEALED_B = byteArrayOf(
-    0x9A.toByte(), 0x5A.toByte(), 0x6C.toByte(), 0x78.toByte(), 0xDE.toByte(), 0x9A.toByte(), 0x83.toByte(), 0x50.toByte(),
-    0xF0.toByte(), 0xB3.toByte(), 0x7C.toByte(), 0xD2.toByte(), 0x27.toByte(), 0xBB.toByte(), 0x9C.toByte(), 0x1A.toByte(),
-    0xB9.toByte(), 0x9F.toByte(), 0x3C.toByte(), 0xB5.toByte(), 0x47.toByte(), 0xD0.toByte(), 0x81.toByte(), 0x35.toByte(),
-    0xEE.toByte(), 0xAA.toByte(), 0xAE.toByte(), 0xD5.toByte(), 0x98.toByte(), 0xE9.toByte(), 0x5E.toByte(), 0xA9.toByte(),
-  )
-
   private val SEALED_VIP_SLOT_A = byteArrayOf(
     0x55.toByte(), 0x16.toByte(), 0x79.toByte(), 0x7C.toByte(), 0xED.toByte(), 0x54.toByte(), 0xB3.toByte(), 0x05.toByte(),
     0x33.toByte(), 0x8A.toByte(), 0xAE.toByte(), 0x91.toByte(), 0x34.toByte(), 0x03.toByte(), 0xD0.toByte(), 0xD5.toByte(),
@@ -137,18 +132,6 @@ internal object RuntimeVault {
     0x8D.toByte(), 0xB1.toByte(), 0x28.toByte(), 0x63.toByte(), 0x69.toByte(), 0x27.toByte(), 0x22.toByte(), 0x83.toByte(),
     0x1B.toByte(), 0x14.toByte(), 0x5F.toByte(), 0xA5.toByte(), 0xEC.toByte(), 0xAF.toByte(), 0xA6.toByte(), 0xC8.toByte(),
     0x5F.toByte(), 0x48.toByte(), 0xE7.toByte(), 0xB7.toByte(), 0x10.toByte(), 0xFF.toByte(), 0xF1.toByte(), 0xD0.toByte(),
-  )
-
-  private val SEALED_VIP_SLOT_B = byteArrayOf(
-    0xCF.toByte(), 0x84.toByte(), 0x51.toByte(), 0x46.toByte(), 0x37.toByte(), 0x2F.toByte(), 0xBE.toByte(), 0xB5.toByte(),
-    0xD1.toByte(), 0x45.toByte(), 0xAC.toByte(), 0xDB.toByte(), 0x75.toByte(),
-  )
-
-  private val HASH_SEALED_VIP_B = byteArrayOf(
-    0xDA.toByte(), 0x03.toByte(), 0x7F.toByte(), 0xCD.toByte(), 0x14.toByte(), 0xF3.toByte(), 0xC5.toByte(), 0x76.toByte(),
-    0x1E.toByte(), 0x31.toByte(), 0x29.toByte(), 0xB7.toByte(), 0x49.toByte(), 0x5C.toByte(), 0xF7.toByte(), 0xF7.toByte(),
-    0xE4.toByte(), 0x02.toByte(), 0x05.toByte(), 0xD3.toByte(), 0xDA.toByte(), 0xED.toByte(), 0x9F.toByte(), 0x92.toByte(),
-    0x27.toByte(), 0x0F.toByte(), 0xFF.toByte(), 0x62.toByte(), 0x22.toByte(), 0xA1.toByte(), 0x8F.toByte(), 0x19.toByte(),
   )
 
   private val HASH_LUT = byteArrayOf(
@@ -200,6 +183,15 @@ internal object RuntimeVault {
     return sha256(input)
   }
 
+  private fun deriveTransportAesKey(appName: String, packageName: String, lut: ByteArray): SecretKeySpec {
+    val master = deriveMasterKey(appName, packageName)
+    val md = MessageDigest.getInstance("SHA-256")
+    md.update(master)
+    md.update(lut)
+    md.update("ARIYAN_V4_RUNTIME_TRANSPORT".toByteArray(Charsets.UTF_8))
+    return SecretKeySpec(md.digest(), "AES")
+  }
+
   private fun decodeSlotBytes(
     masterKey: ByteArray,
     lut: ByteArray,
@@ -245,17 +237,13 @@ internal object RuntimeVault {
       val e1Bytes = decodeSlotBytes(masterKey, lut, 1, SECONDARY_DATA)
       val e2Bytes = decodeSlotBytes(masterKey, lut, 2, TERTIARY_DATA)
       val sealedA = decodeSlotBytes(masterKey, lut, 3, SEALED_SLOT_A)
-      val sealedB = decodeSlotBytes(masterKey, lut, 4, SEALED_SLOT_B)
       val sealedVipA = decodeSlotBytes(masterKey, lut, 5, SEALED_VIP_SLOT_A)
-      val sealedVipB = decodeSlotBytes(masterKey, lut, 6, SEALED_VIP_SLOT_B)
 
       if (!MessageDigest.isEqual(sha256(e0Bytes), HASH_PRIMARY)) return null
       if (!MessageDigest.isEqual(sha256(e1Bytes), HASH_SECONDARY)) return null
       if (!MessageDigest.isEqual(sha256(e2Bytes), HASH_TERTIARY)) return null
       if (!MessageDigest.isEqual(sha256(sealedA), HASH_SEALED_A)) return null
-      if (!MessageDigest.isEqual(sha256(sealedB), HASH_SEALED_B)) return null
       if (!MessageDigest.isEqual(sha256(sealedVipA), HASH_SEALED_VIP_A)) return null
-      if (!MessageDigest.isEqual(sha256(sealedVipB), HASH_SEALED_VIP_B)) return null
 
       val e0 = String(e0Bytes, Charsets.UTF_8)
       val e1 = String(e1Bytes, Charsets.UTF_8)
@@ -266,10 +254,113 @@ internal object RuntimeVault {
       VerifiedRuntimeBundle(
         endpoints = arrayOf(e0, e1, e2),
         sealedName = sealedA,
-        sealedSecret = sealedB,
         sealedVipName = sealedVipA,
-        sealedVipSecret = sealedVipB,
       )
+    } catch (_: Throwable) {
+      null
+    }
+  }
+
+  internal fun sealArchiveSecretWithLut(
+    appName: String,
+    packageName: String,
+    lut: ByteArray,
+    slotId: String,
+    kind: String,
+    vaultVersion: Long,
+    plaintextSecret: String,
+  ): String? {
+    if (
+      lut.size != LUT_SIZE ||
+      !MessageDigest.isEqual(sha256(lut), HASH_LUT) ||
+      !isAppNameDigestValid(appName) ||
+      !isPackageDigestValid(packageName) ||
+      plaintextSecret.isEmpty()
+    ) {
+      return null
+    }
+    return try {
+      val key = deriveTransportAesKey(appName, packageName, lut)
+      val iv = ByteArray(GCM_IV_LEN)
+      secureRandom.nextBytes(iv)
+      val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+      cipher.init(Cipher.ENCRYPT_MODE, key, GCMParameterSpec(GCM_TAG_BITS, iv))
+      cipher.updateAAD("$slotId|$kind|$vaultVersion".toByteArray(Charsets.UTF_8))
+      val ciphertext = cipher.doFinal(plaintextSecret.toByteArray(Charsets.UTF_8))
+      val packed = ByteArray(iv.size + ciphertext.size)
+      System.arraycopy(iv, 0, packed, 0, iv.size)
+      System.arraycopy(ciphertext, 0, packed, iv.size, ciphertext.size)
+      Base64.encodeToString(packed, Base64.NO_WRAP)
+    } catch (_: Throwable) {
+      null
+    }
+  }
+
+  internal fun unsealArchiveSecretWithLut(
+    appName: String,
+    packageName: String,
+    lut: ByteArray,
+    slotId: String,
+    kind: String,
+    vaultVersion: Long,
+    encryptedBlobB64: String,
+  ): String? {
+    if (
+      lut.size != LUT_SIZE ||
+      !MessageDigest.isEqual(sha256(lut), HASH_LUT) ||
+      !isAppNameDigestValid(appName) ||
+      !isPackageDigestValid(packageName) ||
+      encryptedBlobB64.isBlank()
+    ) {
+      return null
+    }
+    return try {
+      val packed = Base64.decode(encryptedBlobB64, Base64.NO_WRAP)
+      if (packed.size <= GCM_IV_LEN + 16) return null
+      val iv = packed.copyOfRange(0, GCM_IV_LEN)
+      val ciphertext = packed.copyOfRange(GCM_IV_LEN, packed.size)
+      val key = deriveTransportAesKey(appName, packageName, lut)
+      val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+      cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(GCM_TAG_BITS, iv))
+      cipher.updateAAD("$slotId|$kind|$vaultVersion".toByteArray(Charsets.UTF_8))
+      val plain = cipher.doFinal(ciphertext)
+      val secret = String(plain, Charsets.UTF_8)
+      plain.fill(0)
+      secret.takeIf { it.isNotEmpty() }
+    } catch (_: Throwable) {
+      null
+    }
+  }
+
+  fun sealArchiveSecretForServer(
+    context: Context,
+    slotId: String,
+    kind: String,
+    vaultVersion: Long,
+    plaintextSecret: String,
+  ): String? {
+    return try {
+      val appCtx = context.applicationContext
+      val appName = appCtx.applicationInfo.loadLabel(appCtx.packageManager).toString()
+      val lut = appCtx.assets.open(LUT_ASSET_NAME).use { it.readBytes() }
+      sealArchiveSecretWithLut(appName, appCtx.packageName, lut, slotId, kind, vaultVersion, plaintextSecret)
+    } catch (_: Throwable) {
+      null
+    }
+  }
+
+  fun unsealArchiveSecretFromServer(
+    context: Context,
+    slotId: String,
+    kind: String,
+    vaultVersion: Long,
+    encryptedBlobB64: String,
+  ): String? {
+    return try {
+      val appCtx = context.applicationContext
+      val appName = appCtx.applicationInfo.loadLabel(appCtx.packageManager).toString()
+      val lut = appCtx.assets.open(LUT_ASSET_NAME).use { it.readBytes() }
+      unsealArchiveSecretWithLut(appName, appCtx.packageName, lut, slotId, kind, vaultVersion, encryptedBlobB64)
     } catch (_: Throwable) {
       null
     }

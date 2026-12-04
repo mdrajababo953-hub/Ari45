@@ -17,6 +17,8 @@
         "usedByDeviceId": { "type": "string", "description": "Latest device shield ID that claimed this key." },
         "usedByDeviceName": { "type": "string", "description": "Latest phone manufacturer and model that claimed this key." },
         "usedByEmail": { "type": "string", "description": "Optional verified email of redeemer." },
+        "vipSlotToken": { "type": "string", "description": "64-hex capability token pointing to /v4_runtime_vault/{vipSlotToken} for VIP archive unlock." },
+        "vipVaultVersion": { "type": "integer", "description": "Version of the VIP archive secret synchronized into this key." },
         "lastOpId": { "type": "string", "description": "Admin operation ID authorizing create/update." },
         "redeemedAt": { "type": "string", "format": "date-time", "description": "Server timestamp of latest redemption." },
         "createdAt": { "type": "string", "format": "date-time", "description": "Key creation timestamp." },
@@ -119,6 +121,9 @@
         "autoScrollTerminal": { "type": "boolean", "description": "Auto-scroll terminal output to bottom as lines arrive." },
         "autoClearOnRestart": { "type": "boolean", "description": "Automatically clear console output on session restart." },
         "compactHeaderMode": { "type": "boolean", "description": "Use compact slim header spacing." },
+        "freeVaultVersion": { "type": "integer", "description": "Current version of the Free GitHub archive vault secret." },
+        "vipVaultVersion": { "type": "integer", "description": "Current version of the VIP GitHub archive vault secret." },
+        "pinnedCertHashes": { "type": "string", "description": "Optional comma-separated official APK signing certificate SHA-256 hex fingerprints." },
         "lastOpId": { "type": "string", "description": "Admin operation ID authorizing config update." },
         "updatedAt": { "type": "string", "format": "date-time", "description": "Latest config update timestamp." }
       },
@@ -232,6 +237,34 @@
         "lastSeenAt": { "type": "string", "format": "date-time", "description": "Latest check-in timestamp." }
       },
       "required": ["deviceId", "deviceName", "appVersion", "vipActive", "firstSeenAt", "lastSeenAt"]
+    },
+    "RuntimeVaultSlot": {
+      "title": "RuntimeVaultSlot",
+      "description": "AES-256-GCM sealed GitHub archive secret stored at /v4_runtime_vault/{slotId} (never plaintext).",
+      "type": "object",
+      "properties": {
+        "slotId": { "type": "string", "description": "'free_slot' or 64-hex capability token." },
+        "kind": { "type": "string", "description": "FREE or VIP." },
+        "encryptedBlob": { "type": "string", "description": "Base64 AES-256-GCM transport ciphertext." },
+        "vaultVersion": { "type": "integer", "description": "Monotonic version rotated on password update." },
+        "lastOpId": { "type": "string", "description": "Admin operation ID." },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Server timestamp." }
+      },
+      "required": ["slotId", "kind", "encryptedBlob", "vaultVersion", "updatedAt"]
+    },
+    "AdminVaultSecrets": {
+      "title": "AdminVaultSecrets",
+      "description": "Admin-only encrypted persistence of both GitHub archive passwords for cross-device Admin editing.",
+      "type": "object",
+      "properties": {
+        "freeEnc": { "type": "string", "description": "Encrypted File 1 (Free) password." },
+        "vipEnc": { "type": "string", "description": "Encrypted File 2 (VIP) password." },
+        "vipSlotToken": { "type": "string", "description": "Active 64-hex VIP vault slot token." },
+        "freeVaultVersion": { "type": "integer", "description": "Free secret version." },
+        "vipVaultVersion": { "type": "integer", "description": "VIP secret version." },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Server timestamp." }
+      },
+      "required": ["freeVaultVersion", "vipVaultVersion", "updatedAt"]
     }
   },
   "firestore": {
@@ -290,6 +323,14 @@
     "/v4_app_users/{deviceId}": {
       "schema": { "$ref": "#/entities/AppUser" },
       "description": "V4 quota-safe per-device user directory with 12h client check-in and 2.5h Admin 1-query cache."
+    },
+    "/v4_runtime_vault/{slotId}": {
+      "schema": { "$ref": "#/entities/RuntimeVaultSlot" },
+      "description": "AES-256-GCM sealed GitHub archive secret slots ('free_slot' or unguessable 64-hex VIP capability token)."
+    },
+    "/v4_admin_spaces/{listToken}/vault/{docId}": {
+      "schema": { "$ref": "#/entities/AdminVaultSecrets" },
+      "description": "Capability-scoped Admin vault storing encrypted copies of both GitHub archive passwords at docId='secrets'."
     }
   }
 }

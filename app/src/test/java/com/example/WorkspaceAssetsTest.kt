@@ -56,17 +56,27 @@ class WorkspaceAssetsTest {
     val md = MessageDigest.getInstance("SHA-256")
     val sealedNameHash = md.digest(bundle.sealedName)
       .joinToString("") { "%02x".format(it) }
-    val sealedSecretHash = md.digest(bundle.sealedSecret)
-      .joinToString("") { "%02x".format(it) }
     val sealedVipNameHash = md.digest(bundle.sealedVipName)
-      .joinToString("") { "%02x".format(it) }
-    val sealedVipSecretHash = md.digest(bundle.sealedVipSecret)
       .joinToString("") { "%02x".format(it) }
 
     assertEquals("4f37abe40b2631d070f6d1a3e573ab1f318874b993adaa2606e7a745f1cb7482", sealedNameHash)
-    assertEquals("9a5a6c78de9a8350f0b37cd227bb9c1ab99f3cb547d08135eeaaaed598e95ea9", sealedSecretHash)
     assertEquals("3cf1ed9d8b30dc948db12863692722831b145fa5ecafa6c85f48e7b710fff1d0", sealedVipNameHash)
-    assertEquals("da037fcd14f3c5761e3129b7495cf7f7e40205d3daed9f92270fff6222a18f19", sealedVipSecretHash)
+  }
+
+  @Test
+  fun `python bridge contains no static zip password hashes`() {
+    val candidates = listOf(
+      File("src/main/python/pyrunner_bridge.py"),
+      File("app/src/main/python/pyrunner_bridge.py"),
+    )
+    val bridgeFile = candidates.firstOrNull { it.exists() }
+      ?: error("Missing pyrunner_bridge.py")
+    val src = bridgeFile.readText()
+    assertFalse(src.contains("_EXPECTED_ARCHIVE_SECRET_HASH"))
+    assertFalse(src.contains("_EXPECTED_VIP_ARCHIVE_SECRET_HASH"))
+    assertTrue(src.contains("_RamArchiveFinder"))
+    assertTrue(src.contains("_unlock_pylock_entries_in_ram"))
+    assertTrue(src.contains("validate_python_syntax"))
   }
 
   @Test

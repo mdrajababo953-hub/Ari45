@@ -22,6 +22,8 @@ data class VipKeyRecord(
   val usedByDeviceId: String = "",
   val usedByDeviceName: String = "",
   val usedByEmail: String = "",
+  val vipSlotToken: String = "",
+  val vipVaultVersion: Long = 0L,
   @ServerTimestamp val redeemedAt: Timestamp? = null,
   @ServerTimestamp val createdAt: Timestamp? = null,
   @ServerTimestamp val updatedAt: Timestamp? = null,
@@ -151,6 +153,9 @@ data class GlobalAppConfigRecord(
   val autoScrollTerminal: Boolean = true,
   val autoClearOnRestart: Boolean = false,
   val compactHeaderMode: Boolean = false,
+  val freeVaultVersion: Long = 0L,
+  val vipVaultVersion: Long = 0L,
+  val pinnedCertHashes: String = "",
   @ServerTimestamp val updatedAt: Timestamp? = null,
 )
 
@@ -219,4 +224,22 @@ data class VipAccessState(
   val anchorServerMs: Long = 0L,
   val anchorElapsedMs: Long = 0L,
   val isVerifying: Boolean = false,
+  val vipSlotToken: String = "",
+  val vipVaultVersion: Long = 0L,
 )
+
+data class AdminVaultSecretsStatus(
+  val hasFreePassword: Boolean = false,
+  val hasVipPassword: Boolean = false,
+  val freePassword: String = "",
+  val vipPassword: String = "",
+  val vipSlotToken: String = "",
+  val freeVaultVersion: Long = 0L,
+  val vipVaultVersion: Long = 0L,
+)
+
+sealed class RuntimeSecretResolution {
+  data class Success(val archiveSecret: String) : RuntimeSecretResolution()
+  data class Missing(val reason: String) : RuntimeSecretResolution()
+  data class SecurityBlocked(val reason: String) : RuntimeSecretResolution()
+}
