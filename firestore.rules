@@ -1,6 +1,7 @@
 rules_version = '2';
 service cloud.firestore {
   match /databases/{database}/documents {
+    // Default deny blocks ALL legacy V1-V3 unprefixed collections immediately
     match /{document=**} {
       allow read, write: if false;
     }
@@ -31,7 +32,7 @@ service cloud.firestore {
 
     function isGoogleAdmin() {
       return isSignedIn() && (
-        exists(/databases/$(database)/documents/admins/$(request.auth.uid)) ||
+        exists(/databases/$(database)/documents/v4_admins/$(request.auth.uid)) ||
         (
           'email' in request.auth.token &&
           request.auth.token.email == 'mdrajababo953@gmail.com' &&
@@ -41,11 +42,11 @@ service cloud.firestore {
     }
 
     function vaultExists() {
-      return exists(/databases/$(database)/documents/admin_vault/credentials);
+      return exists(/databases/$(database)/documents/v4_admin_vault/credentials);
     }
 
     function vaultData() {
-      return get(/databases/$(database)/documents/admin_vault/credentials).data;
+      return get(/databases/$(database)/documents/v4_admin_vault/credentials).data;
     }
 
     function bootstrapPassHash() {
@@ -63,16 +64,16 @@ service cloud.firestore {
 
     function isValidActiveSession(sessionId) {
       return isValidHex64(sessionId) &&
-             exists(/databases/$(database)/documents/admin_sessions/$(sessionId)) && (
-               get(/databases/$(database)/documents/admin_sessions/$(sessionId)).data.adminEmail == 'mdrajababo953@gmail.com' &&
+             exists(/databases/$(database)/documents/v4_admin_sessions/$(sessionId)) && (
+               get(/databases/$(database)/documents/v4_admin_sessions/$(sessionId)).data.adminEmail == 'mdrajababo953@gmail.com' &&
                (
                  vaultExists()
                    ? (
-                       get(/databases/$(database)/documents/admin_sessions/$(sessionId)).data.passHash == vaultData().passwordHash &&
-                       get(/databases/$(database)/documents/admin_sessions/$(sessionId)).data.passwordVersion == vaultData().passwordVersion
+                       get(/databases/$(database)/documents/v4_admin_sessions/$(sessionId)).data.passHash == vaultData().passwordHash &&
+                       get(/databases/$(database)/documents/v4_admin_sessions/$(sessionId)).data.passwordVersion == vaultData().passwordVersion
                      )
                    : (
-                       get(/databases/$(database)/documents/admin_sessions/$(sessionId)).data.passHash == bootstrapPassHash()
+                       get(/databases/$(database)/documents/v4_admin_sessions/$(sessionId)).data.passHash == bootstrapPassHash()
                      )
                )
              );
@@ -82,9 +83,9 @@ service cloud.firestore {
       return isGoogleAdmin() || (
         'lastOpId' in incoming() &&
         isValidHex64(incoming().lastOpId) &&
-        existsAfter(/databases/$(database)/documents/admin_ops/$(incoming().lastOpId)) &&
-        getAfter(/databases/$(database)/documents/admin_ops/$(incoming().lastOpId)).data.action in allowedActions &&
-        isValidActiveSession(getAfter(/databases/$(database)/documents/admin_ops/$(incoming().lastOpId)).data.sessionId)
+        existsAfter(/databases/$(database)/documents/v4_admin_ops/$(incoming().lastOpId)) &&
+        getAfter(/databases/$(database)/documents/v4_admin_ops/$(incoming().lastOpId)).data.action in allowedActions &&
+        isValidActiveSession(getAfter(/databases/$(database)/documents/v4_admin_ops/$(incoming().lastOpId)).data.sessionId)
       );
     }
 
@@ -96,30 +97,6 @@ service cloud.firestore {
       return isValidHex64(listToken) &&
              vaultExists() &&
              vaultData().listToken == listToken;
-    }
-
-    function isValidUserDoc(data) {
-      return data.userId is string &&
-             data.userId.size() >= 1 && data.userId.size() <= 128 &&
-             data.deviceId is string &&
-             data.deviceId.size() >= 16 && data.deviceId.size() <= 128 &&
-             (!('email' in data) || (data.email is string && data.email.size() <= 200)) &&
-             (!('displayName' in data) || (data.displayName is string && data.displayName.size() <= 120)) &&
-             (!('activeVipKey' in data) || (data.activeVipKey is string && data.activeVipKey.size() <= 128)) &&
-             data.serverClockAt is timestamp && data.serverClockAt <= request.time &&
-             data.createdAt is timestamp && data.createdAt <= request.time &&
-             data.updatedAt is timestamp && data.updatedAt <= request.time;
-    }
-
-    function isValidDeviceProfile(data) {
-      return isValidDeviceId(data.deviceId) &&
-             data.deviceName is string &&
-             data.deviceName.size() >= 1 && data.deviceName.size() <= 120 &&
-             (!('activeVipKey' in data) || (data.activeVipKey is string && data.activeVipKey.size() <= 128)) &&
-             (!('lastOpId' in data) || isValidHex64(data.lastOpId)) &&
-             data.serverClockAt is timestamp && data.serverClockAt <= request.time &&
-             data.createdAt is timestamp && data.createdAt <= request.time &&
-             data.updatedAt is timestamp && data.updatedAt <= request.time;
     }
 
     function isValidVipKey(data) {
@@ -165,8 +142,8 @@ service cloud.firestore {
              (!('durationHours' in existing()) || incoming().durationHours == existing().durationHours) &&
              (!('createdAt' in existing()) || incoming().createdAt == existing().createdAt) &&
              (!('note' in existing()) || incoming().note == existing().note) &&
-             !exists(/databases/$(database)/documents/vip_keys/$(keyId)/redemptions/$(incoming().usedByDeviceId)) &&
-             existsAfter(/databases/$(database)/documents/vip_keys/$(keyId)/redemptions/$(incoming().usedByDeviceId)) &&
+             !exists(/databases/$(database)/documents/v4_vip_keys/$(keyId)/redemptions/$(incoming().usedByDeviceId)) &&
+             existsAfter(/databases/$(database)/documents/v4_vip_keys/$(keyId)/redemptions/$(incoming().usedByDeviceId)) &&
              incoming().diff(existing()).affectedKeys().hasOnly([
                'used', 'usedCount', 'usedByUid', 'usedByDeviceId', 'usedByDeviceName', 'usedByEmail', 'redeemedAt', 'updatedAt'
              ]);
@@ -181,18 +158,6 @@ service cloud.firestore {
              data.updatedAt is timestamp && data.updatedAt <= request.time;
     }
 
-    function isValidDevicePresence(data) {
-      return isValidDeviceId(data.deviceId) &&
-             data.deviceName is string &&
-             data.deviceName.size() >= 1 && data.deviceName.size() <= 120 &&
-             data.vipActive is bool &&
-             data.sessionState is string &&
-             data.sessionState.size() >= 1 && data.sessionState.size() <= 32 &&
-             (!('lastOpId' in data) || isValidHex64(data.lastOpId)) &&
-             data.lastSeen is timestamp && data.lastSeen <= request.time &&
-             data.createdAt is timestamp && data.createdAt <= request.time;
-    }
-
     function isValidBlockedDevice(data) {
       return isValidDeviceId(data.deviceId) &&
              data.deviceName is string &&
@@ -204,20 +169,22 @@ service cloud.firestore {
              data.updatedAt is timestamp && data.updatedAt <= request.time;
     }
 
-    function isValidAppStats(data) {
-      return data.onlineCount is int &&
-             data.onlineCount >= 0 &&
-             data.onlineCount <= 1000000 &&
-             (!('lastDeviceId' in data) || isValidDeviceId(data.lastDeviceId)) &&
-             (!('lastOpId' in data) || isValidHex64(data.lastOpId)) &&
-             data.updatedAt is timestamp &&
-             data.updatedAt <= request.time;
+    function isValidAppUser(data, deviceId) {
+      return isValidDeviceId(deviceId) &&
+             data.deviceId == deviceId &&
+             data.deviceName is string &&
+             data.deviceName.size() >= 1 && data.deviceName.size() <= 120 &&
+             data.appVersion is string &&
+             data.appVersion.size() >= 1 && data.appVersion.size() <= 24 &&
+             data.vipActive is bool &&
+             data.firstSeenAt is timestamp && data.firstSeenAt <= request.time &&
+             data.lastSeenAt is timestamp && data.lastSeenAt <= request.time;
     }
 
     function isDeviceAdminLocked(deviceId) {
       return isValidDeviceId(deviceId) &&
-             exists(/databases/$(database)/documents/admin_lockouts/$(deviceId)) &&
-             get(/databases/$(database)/documents/admin_lockouts/$(deviceId)).data.locked == true;
+             exists(/databases/$(database)/documents/v4_admin_lockouts/$(deviceId)) &&
+             get(/databases/$(database)/documents/v4_admin_lockouts/$(deviceId)).data.locked == true;
     }
 
     function isValidAdminLockout(data) {
@@ -340,66 +307,7 @@ service cloud.firestore {
              data.createdAt is timestamp && data.createdAt <= request.time;
     }
 
-    match /users/{userId} {
-      allow get: if isSignedIn() && isValidId(userId) && (request.auth.uid == userId || isGoogleAdmin());
-      allow list: if isSignedIn() && isGoogleAdmin();
-
-      allow create: if isSignedIn() &&
-                       isValidId(userId) &&
-                       request.auth.uid == userId &&
-                       incoming().userId == request.auth.uid &&
-                       incoming().keys().hasAll(['userId', 'deviceId', 'serverClockAt', 'createdAt', 'updatedAt']) &&
-                       incoming().keys().hasOnly([
-                         'userId', 'email', 'displayName', 'deviceId',
-                         'activeVipKey', 'serverClockAt', 'createdAt', 'updatedAt'
-                       ]) &&
-                       isValidUserDoc(incoming());
-
-      allow update: if isSignedIn() &&
-                       isValidId(userId) &&
-                       isValidUserDoc(incoming()) && (
-                         isGoogleAdmin() ||
-                         (
-                           request.auth.uid == userId &&
-                           incoming().userId == existing().userId &&
-                           incoming().createdAt == existing().createdAt &&
-                           incoming().diff(existing()).affectedKeys().hasOnly([
-                             'email', 'displayName', 'deviceId', 'activeVipKey', 'serverClockAt', 'updatedAt'
-                           ])
-                         )
-                       );
-
-      allow delete: if isSignedIn() && isValidId(userId) && isGoogleAdmin();
-    }
-
-    match /device_profiles/{deviceId} {
-      allow get: if isValidDeviceId(deviceId);
-      allow list: if isGoogleAdmin();
-
-      allow create: if isValidDeviceId(deviceId) &&
-                       incoming().deviceId == deviceId &&
-                       incoming().keys().hasAll(['deviceId', 'deviceName', 'serverClockAt', 'createdAt', 'updatedAt']) &&
-                       incoming().keys().hasOnly([
-                         'deviceId', 'deviceName', 'activeVipKey', 'serverClockAt', 'createdAt', 'updatedAt'
-                       ]) &&
-                       isValidDeviceProfile(incoming());
-
-      allow update: if isValidDeviceId(deviceId) &&
-                       isValidDeviceProfile(incoming()) && (
-                         isAdminAuthorizedForWrite('REVOKE_VIP') ||
-                         (
-                           incoming().deviceId == existing().deviceId &&
-                           incoming().createdAt == existing().createdAt &&
-                           incoming().diff(existing()).affectedKeys().hasOnly([
-                             'deviceName', 'activeVipKey', 'serverClockAt', 'updatedAt'
-                           ])
-                         )
-                       );
-
-      allow delete: if isGoogleAdmin() && isValidDeviceId(deviceId);
-    }
-
-    match /vip_keys/{keyId} {
+    match /v4_vip_keys/{keyId} {
       allow get: if isValidId(keyId);
       allow list: if isGoogleAdmin();
 
@@ -431,11 +339,11 @@ service cloud.firestore {
                          incoming().keys().hasAll(['deviceId', 'deviceName', 'redeemedAt', 'updatedAt']) &&
                          incoming().keys().hasOnly(['deviceId', 'deviceName', 'uid', 'redeemedAt', 'updatedAt']) &&
                          isValidRedemption(incoming()) &&
-                         exists(/databases/$(database)/documents/vip_keys/$(keyId)) &&
-                         get(/databases/$(database)/documents/vip_keys/$(keyId)).data.active == true &&
-                         get(/databases/$(database)/documents/vip_keys/$(keyId)).data.get('deleted', false) == false &&
-                         getAfter(/databases/$(database)/documents/vip_keys/$(keyId)).data.usedCount ==
-                           get(/databases/$(database)/documents/vip_keys/$(keyId)).data.get('usedCount', 0) + 1;
+                         exists(/databases/$(database)/documents/v4_vip_keys/$(keyId)) &&
+                         get(/databases/$(database)/documents/v4_vip_keys/$(keyId)).data.active == true &&
+                         get(/databases/$(database)/documents/v4_vip_keys/$(keyId)).data.get('deleted', false) == false &&
+                         getAfter(/databases/$(database)/documents/v4_vip_keys/$(keyId)).data.usedCount ==
+                           get(/databases/$(database)/documents/v4_vip_keys/$(keyId)).data.get('usedCount', 0) + 1;
 
         allow update: if isValidId(keyId) &&
                          isValidDeviceId(deviceId) &&
@@ -446,38 +354,7 @@ service cloud.firestore {
       }
     }
 
-    match /device_presence/{deviceId} {
-      allow get: if isValidDeviceId(deviceId);
-      allow list: if isGoogleAdmin() || (
-        request.query.limit != null &&
-        request.query.limit >= 1 &&
-        request.query.limit <= 100
-      );
-
-      allow create: if isValidDeviceId(deviceId) &&
-                       incoming().deviceId == deviceId &&
-                       incoming().keys().hasAll(['deviceId', 'deviceName', 'vipActive', 'sessionState', 'lastSeen', 'createdAt']) &&
-                       incoming().keys().hasOnly([
-                         'deviceId', 'deviceName', 'vipActive', 'sessionState', 'lastSeen', 'createdAt'
-                       ]) &&
-                       isValidDevicePresence(incoming());
-
-      allow update: if isValidDeviceId(deviceId) &&
-                       isValidDevicePresence(incoming()) && (
-                         isAdminAuthorizedForWrite('REVOKE_VIP') ||
-                         (
-                           incoming().deviceId == existing().deviceId &&
-                           incoming().createdAt == existing().createdAt &&
-                           incoming().diff(existing()).affectedKeys().hasOnly([
-                             'deviceName', 'vipActive', 'sessionState', 'lastSeen'
-                           ])
-                         )
-                       );
-
-      allow delete: if isValidDeviceId(deviceId);
-    }
-
-    match /blocked_devices/{deviceId} {
+    match /v4_blocked_devices/{deviceId} {
       allow get: if isValidDeviceId(deviceId);
       allow list: if isGoogleAdmin();
 
@@ -499,47 +376,7 @@ service cloud.firestore {
       allow delete: if isGoogleAdmin() && isValidDeviceId(deviceId);
     }
 
-    match /app_stats/{statId} {
-      allow get: if statId == 'live';
-      allow list: if false;
-
-      allow create: if statId == 'live' &&
-                       isValidAppStats(incoming()) &&
-                       incoming().keys().hasAll(['onlineCount', 'updatedAt']) &&
-                       incoming().keys().hasOnly(['onlineCount', 'lastDeviceId', 'lastOpId', 'updatedAt']) && (
-                         isAdminAuthorizedForWrite('RECONCILE_COUNT') ||
-                         (
-                           incoming().onlineCount == 1 &&
-                           'lastDeviceId' in incoming() &&
-                           isValidDeviceId(incoming().lastDeviceId) &&
-                           existsAfter(/databases/$(database)/documents/device_presence/$(incoming().lastDeviceId))
-                         )
-                       );
-
-      allow update: if statId == 'live' &&
-                       isValidAppStats(incoming()) &&
-                       incoming().keys().hasOnly(['onlineCount', 'lastDeviceId', 'lastOpId', 'updatedAt']) && (
-                         isAdminAuthorizedForWrite('RECONCILE_COUNT') ||
-                         (
-                           incoming().diff(existing()).affectedKeys().hasOnly(['onlineCount', 'lastDeviceId', 'updatedAt']) &&
-                           'lastDeviceId' in incoming() &&
-                           isValidDeviceId(incoming().lastDeviceId) && (
-                             (
-                               incoming().onlineCount == existing().onlineCount + 1 &&
-                               existsAfter(/databases/$(database)/documents/device_presence/$(incoming().lastDeviceId))
-                             ) ||
-                             (
-                               incoming().onlineCount == existing().onlineCount - 1 &&
-                               incoming().onlineCount >= 0
-                             )
-                           )
-                         )
-                       );
-
-      allow delete: if false;
-    }
-
-    match /app_config/{configId} {
+    match /v4_app_config/{configId} {
       allow get: if configId == 'global';
       allow list: if false;
 
@@ -564,7 +401,7 @@ service cloud.firestore {
       allow delete: if false;
     }
 
-    match /admin_lockouts/{deviceId} {
+    match /v4_admin_lockouts/{deviceId} {
       allow get: if isValidDeviceId(deviceId);
       allow list: if isGoogleAdmin() || (
         request.query.limit != null &&
@@ -612,7 +449,7 @@ service cloud.firestore {
       allow delete: if isGoogleAdmin() && isValidDeviceId(deviceId);
     }
 
-    match /app_posts/{postId} {
+    match /v4_app_posts/{postId} {
       allow get: if postId == 'vip_free';
       allow list: if false;
 
@@ -625,12 +462,12 @@ service cloud.firestore {
       allow delete: if false;
     }
 
-    match /admins/{adminUid} {
+    match /v4_admins/{adminUid} {
       allow get: if isSignedIn() && isValidId(adminUid) && (request.auth.uid == adminUid || isGoogleAdmin());
       allow list, create, update, delete: if false;
     }
 
-    match /admin_vault/{vaultId} {
+    match /v4_admin_vault/{vaultId} {
       allow get, list: if false;
 
       allow create: if vaultId == 'credentials' &&
@@ -653,19 +490,19 @@ service cloud.firestore {
                          isGoogleAdmin() || (
                            'lastOpId' in incoming() &&
                            isValidHex64(incoming().lastOpId) &&
-                           existsAfter(/databases/$(database)/documents/admin_ops/$(incoming().lastOpId)) &&
-                           getAfter(/databases/$(database)/documents/admin_ops/$(incoming().lastOpId)).data.action == 'CHANGE_PASSWORD' &&
-                           getAfter(/databases/$(database)/documents/admin_ops/$(incoming().lastOpId)).data.oldPassHash == existing().passwordHash &&
-                           getAfter(/databases/$(database)/documents/admin_ops/$(incoming().lastOpId)).data.newPassHash == incoming().passwordHash &&
-                           getAfter(/databases/$(database)/documents/admin_ops/$(incoming().lastOpId)).data.newListToken == incoming().listToken &&
-                           existsAfter(/databases/$(database)/documents/admin_auth_boxes/$(incoming().authBoxId))
+                           existsAfter(/databases/$(database)/documents/v4_admin_ops/$(incoming().lastOpId)) &&
+                           getAfter(/databases/$(database)/documents/v4_admin_ops/$(incoming().lastOpId)).data.action == 'CHANGE_PASSWORD' &&
+                           getAfter(/databases/$(database)/documents/v4_admin_ops/$(incoming().lastOpId)).data.oldPassHash == existing().passwordHash &&
+                           getAfter(/databases/$(database)/documents/v4_admin_ops/$(incoming().lastOpId)).data.newPassHash == incoming().passwordHash &&
+                           getAfter(/databases/$(database)/documents/v4_admin_ops/$(incoming().lastOpId)).data.newListToken == incoming().listToken &&
+                           existsAfter(/databases/$(database)/documents/v4_admin_auth_boxes/$(incoming().authBoxId))
                          )
                        );
 
       allow delete: if false;
     }
 
-    match /admin_auth_boxes/{authBoxId} {
+    match /v4_admin_auth_boxes/{authBoxId} {
       allow get: if isValidHex64(authBoxId);
       allow list: if false;
 
@@ -675,21 +512,21 @@ service cloud.firestore {
                          isGoogleAdmin() ||
                          (
                            !vaultExists() &&
-                           existsAfter(/databases/$(database)/documents/admin_vault/credentials) &&
-                           getAfter(/databases/$(database)/documents/admin_vault/credentials).data.authBoxId == authBoxId &&
-                           getAfter(/databases/$(database)/documents/admin_vault/credentials).data.listToken == incoming().listToken &&
-                           getAfter(/databases/$(database)/documents/admin_vault/credentials).data.passwordVersion == incoming().passwordVersion
+                           existsAfter(/databases/$(database)/documents/v4_admin_vault/credentials) &&
+                           getAfter(/databases/$(database)/documents/v4_admin_vault/credentials).data.authBoxId == authBoxId &&
+                           getAfter(/databases/$(database)/documents/v4_admin_vault/credentials).data.listToken == incoming().listToken &&
+                           getAfter(/databases/$(database)/documents/v4_admin_vault/credentials).data.passwordVersion == incoming().passwordVersion
                          ) ||
                          (
                            vaultExists() &&
                            'lastOpId' in incoming() &&
                            isValidHex64(incoming().lastOpId) &&
-                           existsAfter(/databases/$(database)/documents/admin_ops/$(incoming().lastOpId)) &&
-                           getAfter(/databases/$(database)/documents/admin_ops/$(incoming().lastOpId)).data.action == 'CHANGE_PASSWORD' &&
-                           getAfter(/databases/$(database)/documents/admin_ops/$(incoming().lastOpId)).data.oldPassHash == vaultData().passwordHash &&
-                           getAfter(/databases/$(database)/documents/admin_ops/$(incoming().lastOpId)).data.newListToken == incoming().listToken &&
-                           existsAfter(/databases/$(database)/documents/admin_vault/credentials) &&
-                           getAfter(/databases/$(database)/documents/admin_vault/credentials).data.authBoxId == authBoxId
+                           existsAfter(/databases/$(database)/documents/v4_admin_ops/$(incoming().lastOpId)) &&
+                           getAfter(/databases/$(database)/documents/v4_admin_ops/$(incoming().lastOpId)).data.action == 'CHANGE_PASSWORD' &&
+                           getAfter(/databases/$(database)/documents/v4_admin_ops/$(incoming().lastOpId)).data.oldPassHash == vaultData().passwordHash &&
+                           getAfter(/databases/$(database)/documents/v4_admin_ops/$(incoming().lastOpId)).data.newListToken == incoming().listToken &&
+                           existsAfter(/databases/$(database)/documents/v4_admin_vault/credentials) &&
+                           getAfter(/databases/$(database)/documents/v4_admin_vault/credentials).data.authBoxId == authBoxId
                          )
                        );
 
@@ -699,13 +536,13 @@ service cloud.firestore {
         isGoogleAdmin() ||
         (
           vaultExists() &&
-          getAfter(/databases/$(database)/documents/admin_vault/credentials).data.passwordVersion > vaultData().passwordVersion &&
-          getAfter(/databases/$(database)/documents/admin_vault/credentials).data.authBoxId != authBoxId
+          getAfter(/databases/$(database)/documents/v4_admin_vault/credentials).data.passwordVersion > vaultData().passwordVersion &&
+          getAfter(/databases/$(database)/documents/v4_admin_vault/credentials).data.authBoxId != authBoxId
         )
       );
     }
 
-    match /admin_sessions/{sessionId} {
+    match /v4_admin_sessions/{sessionId} {
       allow get: if isValidHex64(sessionId) && (
         isGoogleAdmin() || (
           existing().adminEmail == 'mdrajababo953@gmail.com' && (
@@ -747,16 +584,16 @@ service cloud.firestore {
                        ]) &&
                        isValidAdminSession(incoming()) && (
                          isGoogleAdmin() || (
-                           incoming().passHash == getAfter(/databases/$(database)/documents/admin_vault/credentials).data.passwordHash &&
-                           incoming().listToken == getAfter(/databases/$(database)/documents/admin_vault/credentials).data.listToken &&
-                           incoming().passwordVersion == getAfter(/databases/$(database)/documents/admin_vault/credentials).data.passwordVersion
+                           incoming().passHash == getAfter(/databases/$(database)/documents/v4_admin_vault/credentials).data.passwordHash &&
+                           incoming().listToken == getAfter(/databases/$(database)/documents/v4_admin_vault/credentials).data.listToken &&
+                           incoming().passwordVersion == getAfter(/databases/$(database)/documents/v4_admin_vault/credentials).data.passwordVersion
                          )
                        );
 
       allow delete: if isValidHex64(sessionId);
     }
 
-    match /admin_ops/{opId} {
+    match /v4_admin_ops/{opId} {
       allow get, list, update, delete: if false;
 
       allow create: if isValidHex64(opId) &&
@@ -769,7 +606,7 @@ service cloud.firestore {
                        isValidActiveSession(incoming().sessionId);
     }
 
-    match /admin_spaces/{listToken} {
+    match /v4_admin_spaces/{listToken} {
       allow read, write: if false;
 
       match /keys/{keyId} {
@@ -797,6 +634,27 @@ service cloud.firestore {
                                  );
         allow delete: if isValidDeviceId(deviceId) && (isGoogleAdmin() || isValidVaultListToken(listToken));
       }
+    }
+
+    match /v4_app_users/{deviceId} {
+      allow get: if isValidDeviceId(deviceId);
+      allow list: if isGoogleAdmin() || (
+        request.query.limit != null &&
+        request.query.limit >= 1 &&
+        request.query.limit <= 150
+      );
+
+      allow create: if isValidAppUser(incoming(), deviceId) &&
+                       incoming().keys().hasAll(['deviceId', 'deviceName', 'appVersion', 'vipActive', 'firstSeenAt', 'lastSeenAt']) &&
+                       incoming().keys().hasOnly(['deviceId', 'deviceName', 'appVersion', 'vipActive', 'firstSeenAt', 'lastSeenAt']);
+
+      allow update: if isValidAppUser(incoming(), deviceId) &&
+                       incoming().deviceId == existing().deviceId &&
+                       incoming().firstSeenAt == existing().firstSeenAt &&
+                       incoming().keys().hasAll(['deviceId', 'deviceName', 'appVersion', 'vipActive', 'firstSeenAt', 'lastSeenAt']) &&
+                       incoming().keys().hasOnly(['deviceId', 'deviceName', 'appVersion', 'vipActive', 'firstSeenAt', 'lastSeenAt']);
+
+      allow delete: if isGoogleAdmin() && isValidDeviceId(deviceId);
     }
   }
 }

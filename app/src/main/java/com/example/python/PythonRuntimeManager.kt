@@ -2,6 +2,7 @@ package com.example.python
 
 import android.content.Context
 import android.content.Intent
+import android.os.SystemClock
 import android.provider.Settings
 import androidx.core.content.ContextCompat
 import com.chaquo.python.Python
@@ -25,14 +26,24 @@ enum class RunnerStatus {
   ERROR,
 }
 
+enum class PackageInstallStatus {
+  IDLE,
+  CHECKING,
+  INSTALLING,
+  READY,
+  ERROR,
+}
+
 object PythonRuntimeManager {
   private val terminalBuffer = TerminalBuffer(maxLines = 450)
   private val shellExecutor = Executors.newSingleThreadExecutor()
+  private val packageBootstrapExecutor = Executors.newSingleThreadExecutor()
   private val controlExecutor = Executors.newCachedThreadPool()
   private val uiFlushExecutor = Executors.newSingleThreadScheduledExecutor()
   private val bufferDirty = AtomicBoolean(false)
   private val flushScheduled = AtomicBoolean(false)
   private val sessionActive = AtomicBoolean(false)
+  private val bootstrapInFlight = AtomicBoolean(false)
   private val sessionTokenGen = AtomicLong(0L)
   private val activeSessionToken = AtomicLong(0L)
 
@@ -41,6 +52,18 @@ object PythonRuntimeManager {
 
   private val _statusDetail = MutableStateFlow("Ready")
   val statusDetail: StateFlow<String> = _statusDetail.asStateFlow()
+
+  private val _packageInstallStatus = MutableStateFlow(PackageInstallStatus.IDLE)
+  val packageInstallStatus: StateFlow<PackageInstallStatus> = _packageInstallStatus.asStateFlow()
+
+  private val _packageProgressText = MutableStateFlow("")
+  val packageProgressText: StateFlow<String> = _packageProgressText.asStateFlow()
+
+  private val _packageProgressFraction = MutableStateFlow(0f)
+  val packageProgressFraction: StateFlow<Float> = _packageProgressFraction.asStateFlow()
+
+  private val _packageErrorDetail = MutableStateFlow("")
+  val packageErrorDetail: StateFlow<String> = _packageErrorDetail.asStateFlow()
 
   private val _terminalLines = MutableStateFlow<List<TerminalLine>>(emptyList())
   val terminalLines: StateFlow<List<TerminalLine>> = _terminalLines.asStateFlow()
@@ -60,23 +83,49 @@ object PythonRuntimeManager {
   private val _updateTelegramUrl = MutableStateFlow<String?>(null)
   val updateTelegramUrl: StateFlow<String?> = _updateTelegramUrl.asStateFlow()
 
+  private val _isVipActive = MutableStateFlow(false)
+  val isVipActive: StateFlow<Boolean> = _isVipActive.asStateFlow()
+
   private val vipAccessGranted = AtomicBoolean(false)
   @Volatile private var vipExpiresAtServerMs: Long = 0L
   @Volatile private var vipClockOffsetMs: Long = 0L
+  @Volatile private var vipAnchorServerMs: Long = 0L
+  @Volatile private var vipAnchorElapsedMs: Long = 0L
 
-  fun setVipAccessGrant(active: Boolean, expiresAtServerMs: Long, serverClockOffsetMs: Long) {
+  fun setVipAccessGrant(
+    active: Boolean,
+    expiresAtServerMs: Long,
+    serverClockOffsetMs: Long,
+    anchorServerMs: Long = 0L,
+    anchorElapsedMs: Long = SystemClock.elapsedRealtime(),
+  ) {
     vipExpiresAtServerMs = expiresAtServerMs
     vipClockOffsetMs = serverClockOffsetMs
+    vipAnchorServerMs = anchorServerMs
+    vipAnchorElapsedMs = anchorElapsedMs
     vipAccessGranted.set(active)
+    _isVipActive.value = active && isVipLaunchPermitted()
   }
 
   fun isVipLaunchPermitted(): Boolean {
-    if (!vipAccessGranted.get()) return false
-    val estimatedServerNow = System.currentTimeMillis() + vipClockOffsetMs
-    if (vipExpiresAtServerMs > 0L && estimatedServerNow < vipExpiresAtServerMs) {
+    if (!vipAccessGranted.get()) {
+      if (_isVipActive.value) _isVipActive.value = false
+      return false
+    }
+    val wallEstimate = System.currentTimeMillis() + vipClockOffsetMs
+    val monotonicEstimate = if (vipAnchorServerMs > 0L && vipAnchorElapsedMs > 0L) {
+      val delta = (SystemClock.elapsedRealtime() - vipAnchorElapsedMs).coerceAtLeast(0L)
+      vipAnchorServerMs + delta
+    } else {
+      0L
+    }
+    val effectiveNow = maxOf(wallEstimate, monotonicEstimate)
+    if (vipExpiresAtServerMs > 0L && effectiveNow < vipExpiresAtServerMs) {
+      if (!_isVipActive.value) _isVipActive.value = true
       return true
     }
     vipAccessGranted.set(false)
+    _isVipActive.value = false
     return false
   }
 
@@ -264,11 +313,67 @@ object PythonRuntimeManager {
     return Python.getInstance()
   }
 
+  private const val CORE_PACKAGES_MARKER = ".core_packages_v4_ok"
+
+  fun arePackagesCachedLocally(context: Context): Boolean {
+    val marker = File(getExtraPackagesDir(context), CORE_PACKAGES_MARKER)
+    return marker.isFile
+  }
+
+  fun bootstrapRuntimePackagesIfNeeded(context: Context, forceRetry: Boolean = false) {
+    val appCtx = context.applicationContext
+    if (!forceRetry && arePackagesCachedLocally(appCtx)) {
+      _packageProgressFraction.value = 1f
+      _packageProgressText.value = "Packages ready"
+      _packageErrorDetail.value = ""
+      _packageInstallStatus.value = PackageInstallStatus.READY
+      return
+    }
+    if (!bootstrapInFlight.compareAndSet(false, true)) return
+
+    _packageErrorDetail.value = ""
+    _packageProgressFraction.value = 0.04f
+    _packageProgressText.value = "Packages Installing…"
+    _packageInstallStatus.value = PackageInstallStatus.INSTALLING
+
+    packageBootstrapExecutor.execute {
+      try {
+        val extraPkgs = getExtraPackagesDir(appCtx)
+        val py = ensurePythonStarted(appCtx)
+        val bridge = py.getModule("pyrunner_bridge")
+        val result = bridge.callAttr(
+          "bootstrap_core_packages",
+          extraPkgs.absolutePath,
+          PackageProgressCallback(),
+        ).toString()
+        if (result == "READY") {
+          _packageProgressFraction.value = 1f
+          _packageProgressText.value = "Packages ready"
+          _packageErrorDetail.value = ""
+          _packageInstallStatus.value = PackageInstallStatus.READY
+        } else {
+          _packageErrorDetail.value = "Internet required on first launch to install Python packages."
+          _packageProgressText.value = "Package install paused"
+          _packageInstallStatus.value = PackageInstallStatus.ERROR
+        }
+      } catch (t: Throwable) {
+        _packageErrorDetail.value = t.message?.take(120) ?: "Failed to install runtime packages"
+        _packageProgressText.value = "Package install failed"
+        _packageInstallStatus.value = PackageInstallStatus.ERROR
+      } finally {
+        bootstrapInFlight.set(false)
+      }
+    }
+  }
+
   fun startPythonSession(context: Context, extraArgs: List<String> = emptyList()) {
     if (!IntegrityGuard.verifyOrExit(context)) return
     if (sessionActive.get()) {
       appendSystemLine("\u001B[38;5;214m[!] Already running.\u001B[0m")
       return
+    }
+    if (_packageInstallStatus.value == PackageInstallStatus.INSTALLING) {
+      appendSystemLine("\u001B[38;5;214m[!] Packages are still installing, starting once ready…\u001B[0m")
     }
     _updateTelegramUrl.value = null
     _runnerStatus.value = RunnerStatus.INSTALLING
@@ -459,6 +564,22 @@ object PythonRuntimeManager {
       val extraPkgs = getExtraPackagesDir(context)
       val py = ensurePythonStarted(context)
       val bridge = py.getModule("pyrunner_bridge")
+      val ready = bridge.callAttr("are_core_packages_ready", extraPkgs.absolutePath).toBoolean()
+      if (!ready) {
+        _packageInstallStatus.value = PackageInstallStatus.INSTALLING
+        onNotificationUpdate("ARIYAN GLORY PRO · Installing", "Packages Installing…")
+        val bootRes = bridge.callAttr(
+          "bootstrap_core_packages",
+          extraPkgs.absolutePath,
+          PackageProgressCallback(),
+        ).toString()
+        if (bootRes == "READY") {
+          _packageProgressFraction.value = 1f
+          _packageProgressText.value = "Packages ready"
+          _packageErrorDetail.value = ""
+          _packageInstallStatus.value = PackageInstallStatus.READY
+        }
+      }
       val callback = BridgeCallback(token, onNotificationUpdate)
       val useVipBundle = isVipLaunchPermitted()
       bridge.callAttr(
@@ -562,6 +683,18 @@ object PythonRuntimeManager {
         RunnerStatus.ERROR ->
           onNotificationUpdate?.invoke("ARIYAN GLORY PRO · Error", detail)
         RunnerStatus.IDLE -> Unit
+      }
+    }
+  }
+
+  class PackageProgressCallback {
+    @Suppress("unused")
+    fun onProgress(completed: Int, total: Int, detail: String) {
+      val safeTotal = if (total <= 0) 1 else total
+      val fraction = (completed.toFloat() / safeTotal.toFloat()).coerceIn(0f, 1f)
+      _packageProgressFraction.value = fraction
+      if (detail.isNotBlank()) {
+        _packageProgressText.value = detail
       }
     }
   }

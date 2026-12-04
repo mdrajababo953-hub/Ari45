@@ -2,7 +2,15 @@ package com.example.ui
 
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.horizontalScroll
@@ -23,6 +31,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -36,19 +45,24 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.example.R
 import com.example.firebase.AdminLockoutRecord
+import com.example.firebase.AppUserRecord
 import com.example.firebase.BlockedDeviceRecord
-import com.example.firebase.DevicePresenceRecord
 import com.example.firebase.GlobalAppConfigRecord
 import com.example.firebase.VipAccessState
 import com.example.firebase.VipFreePostRecord
@@ -60,6 +74,7 @@ import com.example.ui.theme.ImperialGoldBright
 import com.example.ui.theme.ImperialObsidian
 import com.example.ui.theme.JetBrainsMonoFamily
 import com.example.ui.theme.NeonEmerald
+import com.example.ui.theme.NeonMagenta
 import com.example.ui.theme.OnRoyalGold
 import com.example.ui.theme.RoyalGold
 import com.example.ui.theme.SignalCrimson
@@ -72,13 +87,14 @@ private data class AdminTabItem(
 @Composable
 internal fun AdminControlCenterScreen(
   vipState: VipAccessState,
-  liveUserCount: Int,
+  adminUsers: List<AppUserRecord>,
+  usersLastSyncedMs: Long,
   adminKeys: List<VipKeyRecord>,
-  adminOnlineDevices: List<DevicePresenceRecord>,
   adminBlockedDevices: List<BlockedDeviceRecord>,
   adminLockouts: List<AdminLockoutRecord>,
   globalConfig: GlobalAppConfigRecord,
   vipFreePost: VipFreePostRecord,
+  isAdminSyncing: Boolean,
   adminNotice: String?,
   isPasswordChanging: Boolean,
   passwordChangeError: String?,
@@ -89,19 +105,19 @@ internal fun AdminControlCenterScreen(
   onChangeOnlinePassword: (currentPassword: String, newPassword: String, confirmPassword: String) -> Unit,
   onSignOutAdmin: () -> Unit,
   onRefreshKeys: () -> Unit,
+  onForceSyncUsers: () -> Unit,
   onCreateKey: (customKey: String, keyPrefix: String, totalHours: Int, maxUsers: Int, note: String) -> Unit,
   onBulkCreateKeys: (count: Int, keyPrefix: String, totalHours: Int, maxUsers: Int, note: String) -> Unit,
   onToggleKey: (keyId: String, active: Boolean) -> Unit,
   onExtendKeyHours: (keyId: String, extraHours: Int) -> Unit,
   onIncreaseKeySlots: (keyId: String, extraSlots: Int) -> Unit,
   onDeleteKey: (keyId: String) -> Unit,
+  onRevokeVipKey: (keyId: String) -> Unit,
   onShowNotice: (String) -> Unit,
   onPublishVipFreePost: (enabled: Boolean, title: String, content: String, linkUrl: String) -> Unit,
-  onRevokeDeviceVip: (deviceId: String, deviceName: String) -> Unit,
   onBlockDevice: (deviceId: String, deviceName: String, reason: String) -> Unit,
   onUnblockDevice: (deviceId: String, deviceName: String) -> Unit,
   onUnlockAdminLockout: (deviceId: String, deviceName: String) -> Unit,
-  onReconcileLiveCount: () -> Unit,
   onUpdateGlobalConfig: (GlobalAppConfigRecord) -> Unit,
   onResetGlobalConfig: () -> Unit,
   onBack: () -> Unit,
@@ -111,19 +127,30 @@ internal fun AdminControlCenterScreen(
   var selectedTab by remember { mutableIntStateOf(0) }
   val lockedCount = adminLockouts.count { it.locked }
   val openKeysCount = adminKeys.count { it.active && !it.isSlotsExhausted }
-  val tabs = remember(liveUserCount, adminKeys.size, lockedCount) {
+  val tabs = remember(adminUsers.size, adminKeys.size, lockedCount) {
     listOf(
       AdminTabItem("Command Deck", AppIcons.Dashboard),
       AdminTabItem("App Studio", AppIcons.Palette),
       AdminTabItem("VIP Keys (${adminKeys.size})", AppIcons.Key),
       AdminTabItem("Free Post", AppIcons.Campaign),
       AdminTabItem(
-        if (lockedCount > 0) "Devices ($liveUserCount · $lockedCount!)" else "Devices ($liveUserCount)",
+        if (lockedCount > 0) "Users (${adminUsers.size} · $lockedCount!)" else "Users (${adminUsers.size})",
         AppIcons.People,
       ),
       AdminTabItem("Security", AppIcons.Shield),
     )
   }
+
+  val backdropTransition = rememberInfiniteTransition(label = "adminCyberBackdrop")
+  val auraPulse by backdropTransition.animateFloat(
+    initialValue = 0.09f,
+    targetValue = 0.19f,
+    animationSpec = infiniteRepeatable(
+      animation = tween(durationMillis = 3600, easing = LinearEasing),
+      repeatMode = RepeatMode.Reverse,
+    ),
+    label = "adminAuraPulse",
+  )
 
   Scaffold(
     modifier = Modifier
@@ -132,33 +159,94 @@ internal fun AdminControlCenterScreen(
     containerColor = ImperialObsidian,
     contentWindowInsets = WindowInsets.safeDrawing,
   ) { innerPadding ->
-    Box(
-      modifier = Modifier
-        .fillMaxSize()
-        .background(
-          Brush.radialGradient(
-            colors = listOf(
-              RoyalGold.copy(alpha = 0.14f),
-              CyberViolet.copy(alpha = 0.10f),
-              Color.Transparent,
+    Box(modifier = Modifier.fillMaxSize()) {
+      Image(
+        painter = painterResource(R.drawable.img_cyber_backdrop_1795872181792),
+        contentDescription = null,
+        contentScale = ContentScale.Crop,
+        modifier = Modifier
+          .fillMaxSize()
+          .alpha(0.22f),
+      )
+
+      Box(
+        modifier = Modifier
+          .fillMaxSize()
+          .background(
+            Brush.verticalGradient(
+              colors = listOf(
+                Color(0xDC050814),
+                Color(0xBC0A0F20),
+                Color(0xE0040610),
+              ),
             ),
-            center = Offset(160f, 120f),
-            radius = 900f,
-          ),
-        )
-        .background(
-          Brush.radialGradient(
-            colors = listOf(
-              ElectricCyan.copy(alpha = 0.10f),
-              NeonEmerald.copy(alpha = 0.06f),
-              Color.Transparent,
+          )
+          .background(
+            Brush.radialGradient(
+              colors = listOf(
+                RoyalGold.copy(alpha = auraPulse),
+                CyberViolet.copy(alpha = auraPulse * 0.72f),
+                Color.Transparent,
+              ),
+              center = Offset(180f, 140f),
+              radius = 960f,
             ),
-            center = Offset(900f, 1700f),
-            radius = 1000f,
+          )
+          .background(
+            Brush.radialGradient(
+              colors = listOf(
+                ElectricCyan.copy(alpha = auraPulse * 0.85f),
+                NeonMagenta.copy(alpha = auraPulse * 0.45f),
+                NeonEmerald.copy(alpha = auraPulse * 0.35f),
+                Color.Transparent,
+              ),
+              center = Offset(920f, 1680f),
+              radius = 1080f,
+            ),
           ),
+      )
+
+      Canvas(modifier = Modifier.fillMaxSize()) {
+        val step = 52.dp.toPx()
+        var x = step * 0.5f
+        while (x < size.width) {
+          drawLine(
+            color = ElectricCyan.copy(alpha = 0.045f),
+            start = Offset(x, 0f),
+            end = Offset(x, size.height),
+            strokeWidth = 1f,
+          )
+          x += step
+        }
+        var y = step * 0.5f
+        while (y < size.height) {
+          drawLine(
+            color = RoyalGold.copy(alpha = 0.04f),
+            start = Offset(0f, y),
+            end = Offset(size.width, y),
+            strokeWidth = 1f,
+          )
+          y += step
+        }
+        drawCircle(
+          color = RoyalGold.copy(alpha = 0.08f),
+          radius = size.minDimension * 0.42f,
+          center = Offset(size.width * 0.5f, size.height * 0.24f),
+          style = Stroke(width = 1.2.dp.toPx()),
         )
-        .padding(innerPadding),
-    ) {
+        drawCircle(
+          color = ElectricCyan.copy(alpha = 0.06f),
+          radius = size.minDimension * 0.56f,
+          center = Offset(size.width * 0.5f, size.height * 0.24f),
+          style = Stroke(width = 1.dp.toPx()),
+        )
+      }
+
+      Box(
+        modifier = Modifier
+          .fillMaxSize()
+          .padding(innerPadding),
+      ) {
       Column(
         modifier = Modifier
           .fillMaxSize()
@@ -167,7 +255,6 @@ internal fun AdminControlCenterScreen(
           .padding(horizontal = 12.dp, vertical = 10.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp),
       ) {
-        // Luxury Full-Screen Top Command Bar
         Surface(
           color = DeepGoldSurface.copy(alpha = 0.85f),
           shape = RoundedCornerShape(18.dp),
@@ -221,7 +308,7 @@ internal fun AdminControlCenterScreen(
                     border = BorderStroke(0.8.dp, NeonEmerald.copy(alpha = 0.6f)),
                   ) {
                     Text(
-                      text = "LIVE",
+                      text = "V4 VAULT",
                       style = MaterialTheme.typography.labelSmall.copy(
                         fontSize = 8.sp,
                         fontWeight = FontWeight.ExtraBold,
@@ -275,16 +362,25 @@ internal fun AdminControlCenterScreen(
 
               IconButton(
                 onClick = onRefreshKeys,
+                enabled = !isAdminSyncing,
                 modifier = Modifier
                   .size(48.dp)
                   .testTag("admin_refresh_button"),
               ) {
-                Icon(
-                  imageVector = Icons.Default.Refresh,
-                  contentDescription = "Sync from Firebase",
-                  tint = ElectricCyan,
-                  modifier = Modifier.size(20.dp),
-                )
+                if (isAdminSyncing) {
+                  CircularProgressIndicator(
+                    modifier = Modifier.size(18.dp),
+                    strokeWidth = 2.dp,
+                    color = ElectricCyan,
+                  )
+                } else {
+                  Icon(
+                    imageVector = Icons.Default.Refresh,
+                    contentDescription = "Sync from Firebase",
+                    tint = ElectricCyan,
+                    modifier = Modifier.size(20.dp),
+                  )
+                }
               }
 
               IconButton(
@@ -304,7 +400,6 @@ internal fun AdminControlCenterScreen(
           }
         }
 
-        // Scrollable 6-Tab Navigation Strip
         Row(
           modifier = Modifier
             .fillMaxWidth()
@@ -351,7 +446,6 @@ internal fun AdminControlCenterScreen(
           }
         }
 
-        // Live Operation Notice Banner
         AnimatedVisibility(visible = !adminNotice.isNullOrBlank()) {
           Surface(
             onClick = onClearNotice,
@@ -380,7 +474,6 @@ internal fun AdminControlCenterScreen(
           }
         }
 
-        // Full-Height Active Tab Content
         Box(
           modifier = Modifier
             .weight(1f)
@@ -388,8 +481,8 @@ internal fun AdminControlCenterScreen(
         ) {
           when (selectedTab) {
             0 -> AdminOverviewTab(
-              liveUserCount = liveUserCount,
               adminKeys = adminKeys,
+              usersCount = adminUsers.size,
               blockedCount = adminBlockedDevices.size,
               lockedCount = lockedCount,
               globalConfig = globalConfig,
@@ -415,14 +508,16 @@ internal fun AdminControlCenterScreen(
               onPublishPost = onPublishVipFreePost,
             )
             4 -> AdminLiveDevicesTab(
-              liveUserCount = liveUserCount,
               myDeviceId = vipState.deviceShieldId,
-              onlineDevices = adminOnlineDevices,
+              adminUsers = adminUsers,
+              usersLastSyncedMs = usersLastSyncedMs,
+              adminKeys = adminKeys,
               blockedDevices = adminBlockedDevices,
               adminLockouts = adminLockouts,
-              serverClockOffsetMs = vipState.serverClockOffsetMs,
-              onReconcileLiveCount = onReconcileLiveCount,
-              onRevokeDeviceVip = onRevokeDeviceVip,
+              isSyncing = isAdminSyncing,
+              onSyncAll = onRefreshKeys,
+              onForceSyncUsers = onForceSyncUsers,
+              onRevokeVipKey = onRevokeVipKey,
               onBlockDevice = onBlockDevice,
               onUnblockDevice = onUnblockDevice,
               onUnlockAdminLockout = onUnlockAdminLockout,
@@ -430,7 +525,6 @@ internal fun AdminControlCenterScreen(
             )
             5 -> AdminSecurityTab(
               vipState = vipState,
-              liveUserCount = liveUserCount,
               totalKeysCount = adminKeys.size,
               openKeysCount = openKeysCount,
               blockedDevicesCount = adminBlockedDevices.size,
@@ -447,6 +541,7 @@ internal fun AdminControlCenterScreen(
         }
 
         Spacer(modifier = Modifier.height(2.dp))
+      }
       }
     }
   }

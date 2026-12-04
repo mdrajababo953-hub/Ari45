@@ -8,18 +8,6 @@ import com.google.firebase.firestore.ServerTimestamp
 
 @Keep
 @IgnoreExtraProperties
-data class DeviceProfileRecord(
-  @DocumentId val id: String = "",
-  val deviceId: String = "",
-  val deviceName: String = "",
-  val activeVipKey: String = "",
-  @ServerTimestamp val serverClockAt: Timestamp? = null,
-  @ServerTimestamp val createdAt: Timestamp? = null,
-  @ServerTimestamp val updatedAt: Timestamp? = null,
-)
-
-@Keep
-@IgnoreExtraProperties
 data class VipKeyRecord(
   @DocumentId val id: String = "",
   val active: Boolean = false,
@@ -81,18 +69,6 @@ data class VipKeyRedemptionRecord(
 
 @Keep
 @IgnoreExtraProperties
-data class DevicePresenceRecord(
-  @DocumentId val id: String = "",
-  val deviceId: String = "",
-  val deviceName: String = "",
-  val vipActive: Boolean = false,
-  val sessionState: String = "IDLE",
-  @ServerTimestamp val lastSeen: Timestamp? = null,
-  @ServerTimestamp val createdAt: Timestamp? = null,
-)
-
-@Keep
-@IgnoreExtraProperties
 data class BlockedDeviceRecord(
   @DocumentId val id: String = "",
   val deviceId: String = "",
@@ -101,6 +77,18 @@ data class BlockedDeviceRecord(
   val blocked: Boolean = true,
   @ServerTimestamp val blockedAt: Timestamp? = null,
   @ServerTimestamp val updatedAt: Timestamp? = null,
+)
+
+@Keep
+@IgnoreExtraProperties
+data class AppUserRecord(
+  @DocumentId val id: String = "",
+  val deviceId: String = "",
+  val deviceName: String = "",
+  val appVersion: String = "4.0",
+  val vipActive: Boolean = false,
+  @ServerTimestamp val firstSeenAt: Timestamp? = null,
+  @ServerTimestamp val lastSeenAt: Timestamp? = null,
 )
 
 @Keep
@@ -156,7 +144,7 @@ data class GlobalAppConfigRecord(
   val macro1Command: String = "1",
   val macro2Label: String = "Input 2",
   val macro2Command: String = "2",
-  val showLiveCounter: Boolean = true,
+  val showLiveCounter: Boolean = false,
   val allowFloatingWindow: Boolean = true,
   val showQuickMacros: Boolean = true,
   val showDeleteAccountBtn: Boolean = true,
@@ -185,6 +173,14 @@ data class AdminSessionHandle(
   val listToken: String = "",
   val adminEmail: String = "",
   val passwordVersion: Int = 1,
+)
+
+data class AdminDashboardSnapshot(
+  val keys: List<VipKeyRecord> = emptyList(),
+  val blockedDevices: List<BlockedDeviceRecord> = emptyList(),
+  val lockouts: List<AdminLockoutRecord> = emptyList(),
+  val users: List<AppUserRecord> = emptyList(),
+  val usersCachedAtMs: Long = 0L,
 )
 
 sealed class AdminOnlineLoginOutcome {
@@ -220,5 +216,7 @@ data class VipAccessState(
   val isBlocked: Boolean = false,
   val blockReason: String = "",
   val serverClockOffsetMs: Long = 0L,
+  val anchorServerMs: Long = 0L,
+  val anchorElapsedMs: Long = 0L,
   val isVerifying: Boolean = false,
 )

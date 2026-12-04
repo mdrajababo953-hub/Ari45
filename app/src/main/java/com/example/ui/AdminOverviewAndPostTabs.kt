@@ -66,14 +66,13 @@ internal fun copyAdminText(context: Context, label: String, text: String) {
 
 @Composable
 internal fun AdminOverviewTab(
-  liveUserCount: Int,
   adminKeys: List<VipKeyRecord>,
+  usersCount: Int,
   blockedCount: Int,
   lockedCount: Int,
   globalConfig: GlobalAppConfigRecord,
   onUpdateGlobalConfig: (GlobalAppConfigRecord) -> Unit,
 ) {
-  val openCount = adminKeys.count { it.active && !it.isSlotsExhausted }
   val totalRedemptions = adminKeys.sumOf { it.effectiveUsedCount }
 
   var maintenance by remember(globalConfig.maintenanceMode) { mutableStateOf(globalConfig.maintenanceMode) }
@@ -99,8 +98,8 @@ internal fun AdminOverviewTab(
       modifier = Modifier.fillMaxWidth(),
       horizontalArrangement = Arrangement.spacedBy(7.dp),
     ) {
-      MetricMiniCard("Online", liveUserCount.toString(), NeonEmerald, Modifier.weight(1f))
-      MetricMiniCard("Open Keys", openCount.toString(), ElectricCyan, Modifier.weight(1f))
+      MetricMiniCard("Total Keys", adminKeys.size.toString(), NeonEmerald, Modifier.weight(1f))
+      MetricMiniCard("Users", usersCount.toString(), ElectricCyan, Modifier.weight(1f))
       MetricMiniCard("Uses", totalRedemptions.toString(), RoyalGold, Modifier.weight(1f))
       MetricMiniCard("Blocked", (blockedCount + lockedCount).toString(), SignalCrimson, Modifier.weight(1f))
     }

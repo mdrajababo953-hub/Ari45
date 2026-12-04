@@ -67,6 +67,7 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
@@ -102,6 +103,8 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
@@ -124,6 +127,7 @@ import androidx.lifecycle.viewmodel.viewModelFactory
 import com.example.R
 import com.example.firebase.VipAndPresenceRepository
 import com.example.python.IntegrityGuard
+import com.example.python.PackageInstallStatus
 import com.example.python.RunnerStatus
 import com.example.python.TerminalLine
 import com.example.ui.theme.CyberViolet
@@ -195,6 +199,7 @@ fun PyRunnerScreen() {
           IntegrityGuard.verifyOrExit(context, context.findActivity())
           viewModel.refreshOverlayPermission()
           viewModel.checkPendingGoogleLogin()
+          viewModel.onAppForegrounded()
         }
         Lifecycle.Event.ON_STOP -> viewModel.onAppMovedToBackground()
         else -> Unit
@@ -344,6 +349,7 @@ fun PyRunnerScreen() {
       vipState = state.vipState,
       vipErrorMessage = state.vipErrorMessage,
       vipFreePost = state.vipFreePost,
+      isSyncing = state.isVipSyncing,
       vipWingsEnabled = state.globalConfig.vipWingsEnabled,
       vipWelcomeNote = state.globalConfig.vipWelcomeNote,
       supportUrl = state.globalConfig.supportUrl,
@@ -351,7 +357,12 @@ fun PyRunnerScreen() {
       rgbSweepBrush = rgbSweepBrush,
       rgbAngle = rgbAngle,
       onClearError = viewModel::clearVipError,
-      onActivateKey = viewModel::activateVipKey,
+      onActivateKey = { enteredKey ->
+        viewModel.activateVipKey(enteredKey) {
+          showVipDialog = false
+        }
+      },
+      onSyncStatus = viewModel::refreshVipPortalStatus,
       onOpenFreePostLink = openSafeExternalUrl,
       onOpenSupportUrl = openSafeExternalUrl,
       onOpenChannelUrl = openSafeExternalUrl,
@@ -564,13 +575,14 @@ fun PyRunnerScreen() {
   if (state.showAdminDialog && state.vipState.isAdmin) {
     AdminControlCenterScreen(
       vipState = state.vipState,
-      liveUserCount = state.liveUserCount,
+      adminUsers = state.adminUsers,
+      usersLastSyncedMs = state.usersLastSyncedMs,
       adminKeys = state.adminKeys,
-      adminOnlineDevices = state.adminOnlineDevices,
       adminBlockedDevices = state.adminBlockedDevices,
       adminLockouts = state.adminLockouts,
       globalConfig = state.globalConfig,
       vipFreePost = state.vipFreePost,
+      isAdminSyncing = state.isAdminSyncing,
       adminNotice = state.adminNotice,
       isPasswordChanging = state.isAdminPasswordChanging,
       passwordChangeError = state.adminPasswordChangeError,
@@ -581,19 +593,19 @@ fun PyRunnerScreen() {
       onChangeOnlinePassword = viewModel::changeAdminOnlinePassword,
       onSignOutAdmin = { viewModel.signOutAdmin(credentialManager) },
       onRefreshKeys = viewModel::adminRefreshKeys,
+      onForceSyncUsers = viewModel::adminForceSyncUsers,
       onCreateKey = viewModel::adminCreateKey,
       onBulkCreateKeys = viewModel::adminBulkCreateKeys,
       onToggleKey = viewModel::adminToggleKey,
       onExtendKeyHours = viewModel::adminExtendKeyHours,
       onIncreaseKeySlots = viewModel::adminIncreaseKeySlots,
       onDeleteKey = viewModel::adminDeleteKey,
+      onRevokeVipKey = viewModel::adminRevokeVipKey,
       onShowNotice = viewModel::showAdminNotice,
       onPublishVipFreePost = viewModel::adminPublishVipFreePost,
-      onRevokeDeviceVip = viewModel::adminRevokeDeviceVip,
       onBlockDevice = viewModel::adminBlockDevice,
       onUnblockDevice = viewModel::adminUnblockDevice,
       onUnlockAdminLockout = viewModel::adminUnlockLockout,
-      onReconcileLiveCount = viewModel::adminReconcileLiveCountNow,
       onUpdateGlobalConfig = viewModel::adminUpdateGlobalConfig,
       onResetGlobalConfig = viewModel::adminResetGlobalConfig,
       onBack = viewModel::closeAdminDialog,
@@ -601,6 +613,7 @@ fun PyRunnerScreen() {
     return
   }
 
+  Box(modifier = Modifier.fillMaxSize()) {
   Scaffold(
     modifier = Modifier.fillMaxSize(),
     containerColor = if (isVip) ImperialObsidian else MaterialTheme.colorScheme.background,
@@ -685,7 +698,10 @@ fun PyRunnerScreen() {
             rgbSweepBrush = rgbSweepBrush,
             rgbAngle = rgbAngle,
             lightingMultiplier = lightingMultiplier,
-            onVipClick = { showVipDialog = true },
+            onVipClick = {
+              viewModel.onVipDialogOpened()
+              showVipDialog = true
+            },
             onLoginOrAdminClick = viewModel::onHeaderLoginClicked,
           )
 
@@ -846,6 +862,127 @@ fun PyRunnerScreen() {
             )
           }
 
+          AnimatedVisibility(
+            visible = state.packageInstallStatus == PackageInstallStatus.INSTALLING ||
+              state.packageInstallStatus == PackageInstallStatus.CHECKING ||
+              state.packageInstallStatus == PackageInstallStatus.ERROR,
+          ) {
+            val isPkgError = state.packageInstallStatus == PackageInstallStatus.ERROR
+            val pkgAccent = if (isPkgError) SignalCrimson else ElectricCyan
+            Surface(
+              color = MaterialTheme.colorScheme.surfaceContainerLowest.copy(alpha = 0.94f),
+              shape = RoundedCornerShape(12.dp),
+              border = BorderStroke(1.2.dp, pkgAccent.copy(alpha = 0.6f)),
+              modifier = Modifier
+                .fillMaxWidth()
+                .testTag("package_install_banner"),
+            ) {
+              Column(
+                modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
+                verticalArrangement = Arrangement.spacedBy(5.dp),
+              ) {
+                Row(
+                  modifier = Modifier.fillMaxWidth(),
+                  horizontalArrangement = Arrangement.SpaceBetween,
+                  verticalAlignment = Alignment.CenterVertically,
+                ) {
+                  Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    modifier = Modifier.weight(1f),
+                  ) {
+                    if (isPkgError) {
+                      Icon(
+                        imageVector = AppIcons.ErrorOutline,
+                        contentDescription = null,
+                        tint = SignalCrimson,
+                        modifier = Modifier.size(16.dp),
+                      )
+                    } else {
+                      CircularProgressIndicator(
+                        modifier = Modifier.size(14.dp),
+                        strokeWidth = 2.dp,
+                        color = ElectricCyan,
+                      )
+                    }
+                    Text(
+                      text = if (isPkgError) {
+                        state.packageProgressText.ifBlank { "Package install paused" }
+                      } else {
+                        stringResource(R.string.pkg_installing_title)
+                      },
+                      style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
+                      color = pkgAccent,
+                      maxLines = 1,
+                      overflow = TextOverflow.Ellipsis,
+                    )
+                  }
+                  if (!isPkgError) {
+                    Text(
+                      text = "${(state.packageProgressFraction * 100f).toInt().coerceIn(0, 100)}%",
+                      fontFamily = JetBrainsMonoFamily,
+                      fontSize = 10.5.sp,
+                      fontWeight = FontWeight.Bold,
+                      color = NeonEmerald,
+                    )
+                  }
+                }
+                if (!isPkgError) {
+                  LinearProgressIndicator(
+                    progress = { state.packageProgressFraction.coerceIn(0.04f, 1f) },
+                    color = ElectricCyan,
+                    trackColor = ElectricCyan.copy(alpha = 0.16f),
+                    modifier = Modifier
+                      .fillMaxWidth()
+                      .height(5.dp)
+                      .clip(RoundedCornerShape(999.dp)),
+                  )
+                  if (state.packageProgressText.isNotBlank()) {
+                    Text(
+                      text = state.packageProgressText,
+                      fontFamily = JetBrainsMonoFamily,
+                      fontSize = 9.5.sp,
+                      color = MaterialTheme.colorScheme.onSurfaceVariant,
+                      maxLines = 1,
+                      overflow = TextOverflow.Ellipsis,
+                    )
+                  }
+                } else {
+                  if (state.packageErrorDetail.isNotBlank()) {
+                    Text(
+                      text = state.packageErrorDetail,
+                      style = MaterialTheme.typography.labelSmall,
+                      color = MaterialTheme.colorScheme.onSurfaceVariant,
+                      maxLines = 2,
+                      overflow = TextOverflow.Ellipsis,
+                    )
+                  }
+                  OutlinedButton(
+                    onClick = viewModel::retryPackageBootstrap,
+                    shape = RoundedCornerShape(999.dp),
+                    border = BorderStroke(1.dp, NeonEmerald),
+                    colors = ButtonDefaults.outlinedButtonColors(contentColor = NeonEmerald),
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                    modifier = Modifier
+                      .height(48.dp)
+                      .testTag("package_retry_button"),
+                  ) {
+                    Icon(
+                      imageVector = Icons.Default.Refresh,
+                      contentDescription = null,
+                      modifier = Modifier.size(15.dp),
+                    )
+                    Spacer(modifier = Modifier.width(5.dp))
+                    Text(
+                      text = stringResource(R.string.pkg_installing_retry),
+                      style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                    )
+                  }
+                }
+              }
+            }
+          }
+
           CyberTerminalStage(
             lines = state.terminalLines,
             status = state.runnerStatus,
@@ -880,6 +1017,7 @@ fun PyRunnerScreen() {
             neonBrush = neonEdgeBrush,
             onStart = {
               if (requiresVipGate) {
+                viewModel.onVipDialogOpened()
                 showVipDialog = true
               } else {
                 startWithPermissions()
@@ -888,6 +1026,7 @@ fun PyRunnerScreen() {
             onStop = viewModel::stopSession,
             onRestart = {
               if (requiresVipGate) {
+                viewModel.onVipDialogOpened()
                 showVipDialog = true
               } else {
                 viewModel.restartSession()
@@ -908,6 +1047,14 @@ fun PyRunnerScreen() {
       }
     }
   }
+
+  VipUnlockCelebrationOverlay(
+    keyId = state.vipUnlockCelebrationKey,
+    durationLabel = state.vipUnlockCelebrationDuration,
+    rgbSweepBrush = rgbSweepBrush,
+    onDismiss = viewModel::dismissVipUnlockCelebration,
+  )
+  }
 }
 
 @Composable
@@ -920,46 +1067,86 @@ private fun FixedCornerFloatLauncher(
   onClick: () -> Unit,
   modifier: Modifier = Modifier,
 ) {
-  val iconTint = when {
+  val cdFloating = stringResource(R.string.cd_floating_toggle)
+  val dotColor = when {
     isOverlayVisible -> NeonEmerald
     isVip -> ImperialGoldBright
-    hasOverlayPermission -> ElectricCyan
+    hasOverlayPermission -> Color(0xFFFFB24A)
     else -> SignalAmber
   }
+  val phase = (rgbAngle % 360f) / 360f
 
   Surface(
     onClick = onClick,
     shape = CircleShape,
-    color = if (isVip) Color(0xF0201604) else Color(0xEE080D1A),
+    color = Color(0xFF0B121C),
     shadowElevation = if (isVip) 14.dp else 10.dp,
     modifier = modifier
       .size(48.dp)
+      .semantics { contentDescription = cdFloating }
       .drawBehind {
-        val radius = (size.minDimension / 2f) - 2.dp.toPx()
+        val radius = (size.minDimension / 2f) - 2.2.dp.toPx()
         if (radius > 0f) {
+          if (isVip) {
+            drawCircle(
+              color = RoyalGold.copy(alpha = 0.24f),
+              radius = radius + 2.5.dp.toPx(),
+            )
+          }
           rotate(degrees = rgbAngle, pivot = center) {
             drawCircle(
               brush = rgbSweepBrush,
               radius = radius,
               style = Stroke(width = if (isVip) 7.5.dp.toPx() else 5.5.dp.toPx()),
-              alpha = if (isVip) 0.48f else 0.32f,
+              alpha = if (isVip) 0.45f else 0.30f,
             )
             drawCircle(
               brush = rgbSweepBrush,
               radius = radius,
-              style = Stroke(width = if (isVip) 2.8.dp.toPx() else 2.2.dp.toPx()),
+              style = Stroke(width = if (isVip) 3.2.dp.toPx() else 2.6.dp.toPx()),
+            )
+          }
+          drawCircle(
+            color = Color(0xFF0B121C),
+            radius = (radius - 2.dp.toPx()).coerceAtLeast(1f),
+          )
+          drawCircle(
+            color = Color(0x28FFFFFF),
+            radius = (radius - 2.dp.toPx()).coerceAtLeast(1f),
+            style = Stroke(width = 0.9.dp.toPx()),
+          )
+          if (isVip) {
+            val dropY = size.height * 0.78f + phase * 6.dp.toPx()
+            val dropAlpha = (1f - phase).coerceIn(0f, 0.85f)
+            drawCircle(
+              color = ElectricCyan.copy(alpha = dropAlpha),
+              radius = 1.6.dp.toPx(),
+              center = Offset(center.x - 6.dp.toPx(), dropY),
             )
           }
         }
       }
       .testTag("floating_toggle_button"),
   ) {
-    Box(contentAlignment = Alignment.Center, modifier = Modifier.fillMaxSize()) {
-      Icon(
-        imageVector = AppIcons.PictureInPictureAlt,
-        contentDescription = stringResource(R.string.cd_floating_toggle),
-        tint = iconTint,
-        modifier = Modifier.size(19.dp),
+    Column(
+      horizontalAlignment = Alignment.CenterHorizontally,
+      verticalArrangement = Arrangement.Center,
+      modifier = Modifier.fillMaxSize(),
+    ) {
+      Text(
+        text = "A9X",
+        color = Color(0xFFF3F7FC),
+        fontSize = 11.5.sp,
+        fontWeight = FontWeight.Bold,
+        letterSpacing = 0.5.sp,
+        maxLines = 1,
+      )
+      Spacer(modifier = Modifier.height(2.dp))
+      Box(
+        modifier = Modifier
+          .size(if (isVip) 6.5.dp else 5.5.dp)
+          .clip(CircleShape)
+          .background(dotColor),
       )
     }
   }
@@ -1084,49 +1271,6 @@ private fun CyberHeaderStrip(
               maxLines = 1,
               overflow = TextOverflow.Ellipsis,
             )
-          }
-
-          if (cfg.showLiveCounter) {
-            Row(
-              verticalAlignment = Alignment.CenterVertically,
-              horizontalArrangement = Arrangement.spacedBy(5.dp),
-            ) {
-              Surface(
-                color = NeonEmerald.copy(alpha = 0.14f),
-                shape = RoundedCornerShape(999.dp),
-                border = BorderStroke(0.8.dp, NeonEmerald.copy(alpha = 0.4f)),
-                modifier = Modifier.testTag("live_users_badge"),
-              ) {
-                Row(
-                  modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp),
-                  verticalAlignment = Alignment.CenterVertically,
-                  horizontalArrangement = Arrangement.spacedBy(3.dp),
-                ) {
-                  Box(
-                    modifier = Modifier
-                      .size(4.5.dp)
-                      .alpha(pulseAlpha)
-                      .clip(CircleShape)
-                      .background(NeonEmerald),
-                  )
-                  Icon(
-                    imageVector = AppIcons.People,
-                    contentDescription = stringResource(R.string.cd_live_users),
-                    tint = NeonEmerald,
-                    modifier = Modifier.size(9.dp),
-                  )
-                  Text(
-                    text = stringResource(R.string.live_online_format, state.liveUserCount),
-                    style = MaterialTheme.typography.labelSmall.copy(
-                      fontSize = 8.5.sp,
-                      fontWeight = FontWeight.Bold,
-                    ),
-                    color = NeonEmerald,
-                    maxLines = 1,
-                  )
-                }
-              }
-            }
           }
         }
       }

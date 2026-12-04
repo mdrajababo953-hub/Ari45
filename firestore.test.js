@@ -73,33 +73,59 @@ beforeEach(async () => {
   }
 });
 
-test("Non-admin caller cannot read vault, list keys/blocked/users, or perform admin writes", async () => {
+test("Legacy V1-V3 unprefixed collections are completely disconnected and denied for all callers", async () => {
+  const unauth = deviceDb();
+  const gAdmin = adminDb();
+  const past = new Date(Date.now() - 1000);
+
+  for (const col of [
+    "vip_keys",
+    "device_presence",
+    "app_stats",
+    "device_profiles",
+    "blocked_devices",
+    "app_config",
+    "app_posts",
+    "admin_lockouts",
+    "admin_vault",
+    "admin_auth_boxes",
+    "admin_sessions",
+    "admin_ops",
+    "users",
+    "admins",
+  ]) {
+    await assertFails(unauth.collection(col).doc("test_doc").get());
+    await assertFails(unauth.collection(col).get());
+    await assertFails(unauth.collection(col).doc("test_doc").set({ updatedAt: past }));
+    await assertFails(gAdmin.collection(col).doc("test_doc").get());
+    await assertFails(gAdmin.collection(col).get());
+    await assertFails(gAdmin.collection(col).doc("test_doc").set({ updatedAt: past }));
+  }
+});
+
+test("Non-admin caller cannot read v4 vault, list keys/blocked, or perform admin writes", async () => {
   const unauth = deviceDb();
   const nonAdmin = testEnv
     .authenticatedContext(PUBLIC_USER_UID, { email: "random@gmail.com", email_verified: true })
     .firestore();
 
-  await assertFails(unauth.collection("admin_vault").doc("credentials").get());
-  await assertFails(unauth.collection("vip_keys").get());
-  await assertFails(unauth.collection("device_presence").get()); // unfiltered fails limit check
-  await assertFails(unauth.collection("device_profiles").get());
-  await assertFails(unauth.collection("blocked_devices").get());
-  await assertFails(unauth.collection("users").doc(ADMIN_UID).get());
-  await assertFails(nonAdmin.collection("vip_keys").get());
-  await assertFails(nonAdmin.collection("blocked_devices").get());
-  await assertFails(nonAdmin.collection("users").doc(ADMIN_UID).get());
+  await assertFails(unauth.collection("v4_admin_vault").doc("credentials").get());
+  await assertFails(unauth.collection("v4_vip_keys").get());
+  await assertFails(unauth.collection("v4_blocked_devices").get());
+  await assertFails(nonAdmin.collection("v4_vip_keys").get());
+  await assertFails(nonAdmin.collection("v4_blocked_devices").get());
 });
 
-test("Email spoofing with email_verified=false cannot gain admin privilege", async () => {
+test("Email spoofing with email_verified=false cannot gain v4 admin privilege", async () => {
   const spoofDb = testEnv
     .authenticatedContext("spoof_user", { email: ADMIN_EMAIL, email_verified: false })
     .firestore();
   await assertFails(
-    spoofDb.collection("vip_keys").doc("FAKE_KEY").set({ active: true })
+    spoofDb.collection("v4_vip_keys").doc("FAKE_KEY").set({ active: true })
   );
-  await assertFails(spoofDb.collection("vip_keys").get());
+  await assertFails(spoofDb.collection("v4_vip_keys").get());
   await assertFails(
-    spoofDb.collection("app_posts").doc("vip_free").set({
+    spoofDb.collection("v4_app_posts").doc("vip_free").set({
       enabled: true,
       title: "Hacked",
       content: "Free",
@@ -109,7 +135,7 @@ test("Email spoofing with email_verified=false cannot gain admin privilege", asy
   );
 });
 
-test("Online admin password vault: bootstrap, reject wrong password, rotate password & invalidate old session", async () => {
+test("V4 Online admin password vault: bootstrap, reject wrong password, rotate password & invalidate old session", async () => {
   const client = deviceDb();
   const past = new Date(Date.now() - 2000);
   const initialPassHash = hashAdminPassword(ADMIN_EMAIL, ["nobita", "@#$", "321"].join(""));
@@ -120,7 +146,7 @@ test("Online admin password vault: bootstrap, reject wrong password, rotate pass
   // Wrong password bootstrap MUST fail
   const wrongHash = hashAdminPassword(ADMIN_EMAIL, "wrong_pass_999");
   await assertFails(
-    client.collection("admin_vault").doc("credentials").set({
+    client.collection("v4_admin_vault").doc("credentials").set({
       adminEmail: ADMIN_EMAIL,
       passwordHash: wrongHash,
       listToken: listToken1,
@@ -132,7 +158,7 @@ test("Online admin password vault: bootstrap, reject wrong password, rotate pass
 
   // Wrong email bootstrap MUST fail
   await assertFails(
-    client.collection("admin_vault").doc("credentials").set({
+    client.collection("v4_admin_vault").doc("credentials").set({
       adminEmail: "attacker@gmail.com",
       passwordHash: initialPassHash,
       listToken: listToken1,
@@ -144,7 +170,7 @@ test("Online admin password vault: bootstrap, reject wrong password, rotate pass
 
   // Valid bootstrap batch succeeds atomically
   const bootstrapBatch = client.batch();
-  bootstrapBatch.set(client.collection("admin_vault").doc("credentials"), {
+  bootstrapBatch.set(client.collection("v4_admin_vault").doc("credentials"), {
     adminEmail: ADMIN_EMAIL,
     passwordHash: initialPassHash,
     listToken: listToken1,
@@ -152,14 +178,14 @@ test("Online admin password vault: bootstrap, reject wrong password, rotate pass
     passwordVersion: 1,
     updatedAt: past,
   });
-  bootstrapBatch.set(client.collection("admin_auth_boxes").doc(initialBoxId), {
+  bootstrapBatch.set(client.collection("v4_admin_auth_boxes").doc(initialBoxId), {
     authBoxId: initialBoxId,
     adminEmail: ADMIN_EMAIL,
     listToken: listToken1,
     passwordVersion: 1,
     createdAt: past,
   });
-  bootstrapBatch.set(client.collection("admin_sessions").doc(session1), {
+  bootstrapBatch.set(client.collection("v4_admin_sessions").doc(session1), {
     sessionId: session1,
     deviceId: DEVICE_A,
     deviceName: "Xiaomi Redmi Note 12",
@@ -173,17 +199,17 @@ test("Online admin password vault: bootstrap, reject wrong password, rotate pass
   await assertSucceeds(bootstrapBatch.commit());
 
   // Vault doc stays completely unreadable
-  await assertFails(client.collection("admin_vault").doc("credentials").get());
+  await assertFails(client.collection("v4_admin_vault").doc("credentials").get());
   // Auth box readable ONLY by exact 256-bit box ID; cannot list collection
-  await assertSucceeds(client.collection("admin_auth_boxes").doc(initialBoxId).get());
-  await assertFails(client.collection("admin_auth_boxes").get());
+  await assertSucceeds(client.collection("v4_admin_auth_boxes").doc(initialBoxId).get());
+  await assertFails(client.collection("v4_admin_auth_boxes").get());
   // Valid session can verify itself
-  await assertSucceeds(client.collection("admin_sessions").doc(session1).get());
+  await assertSucceeds(client.collection("v4_admin_sessions").doc(session1).get());
 
   // Another session on Device B logs in with current password
   const session2 = randomHex64();
   await assertSucceeds(
-    client.collection("admin_sessions").doc(session2).set({
+    client.collection("v4_admin_sessions").doc(session2).set({
       sessionId: session2,
       deviceId: DEVICE_B,
       deviceName: "Samsung A54",
@@ -204,7 +230,7 @@ test("Online admin password vault: bootstrap, reject wrong password, rotate pass
   const rotateNow = new Date(Date.now() - 1000);
 
   const rotateBatch = client.batch();
-  rotateBatch.set(client.collection("admin_ops").doc(opId), {
+  rotateBatch.set(client.collection("v4_admin_ops").doc(opId), {
     opId,
     sessionId: session1,
     action: "CHANGE_PASSWORD",
@@ -213,7 +239,7 @@ test("Online admin password vault: bootstrap, reject wrong password, rotate pass
     newListToken: listToken2,
     createdAt: rotateNow,
   });
-  rotateBatch.update(client.collection("admin_vault").doc("credentials"), {
+  rotateBatch.update(client.collection("v4_admin_vault").doc("credentials"), {
     adminEmail: ADMIN_EMAIL,
     passwordHash: newPassHash,
     listToken: listToken2,
@@ -222,7 +248,7 @@ test("Online admin password vault: bootstrap, reject wrong password, rotate pass
     lastOpId: opId,
     updatedAt: rotateNow,
   });
-  rotateBatch.set(client.collection("admin_auth_boxes").doc(newBoxId), {
+  rotateBatch.set(client.collection("v4_admin_auth_boxes").doc(newBoxId), {
     authBoxId: newBoxId,
     adminEmail: ADMIN_EMAIL,
     listToken: listToken2,
@@ -230,8 +256,8 @@ test("Online admin password vault: bootstrap, reject wrong password, rotate pass
     lastOpId: opId,
     createdAt: rotateNow,
   });
-  rotateBatch.delete(client.collection("admin_auth_boxes").doc(initialBoxId));
-  rotateBatch.update(client.collection("admin_sessions").doc(session1), {
+  rotateBatch.delete(client.collection("v4_admin_auth_boxes").doc(initialBoxId));
+  rotateBatch.update(client.collection("v4_admin_sessions").doc(session1), {
     passHash: newPassHash,
     listToken: listToken2,
     passwordVersion: 2,
@@ -239,10 +265,10 @@ test("Online admin password vault: bootstrap, reject wrong password, rotate pass
   });
   await assertSucceeds(rotateBatch.commit());
 
-  // Old session2 (with old passHash & version 1) is IMMEDIATELY invalidated!
-  await assertFails(client.collection("admin_sessions").doc(session2).get());
+  // Old session2 is IMMEDIATELY invalidated
+  await assertFails(client.collection("v4_admin_sessions").doc(session2).get());
   await assertFails(
-    client.collection("admin_ops").doc(randomHex64()).set({
+    client.collection("v4_admin_ops").doc(randomHex64()).set({
       opId: randomHex64(),
       sessionId: session2,
       action: "CREATE_KEY",
@@ -251,15 +277,15 @@ test("Online admin password vault: bootstrap, reject wrong password, rotate pass
   );
 
   // Stale listToken1 is IMMEDIATELY blocked from listing catalog after password rotation
-  await assertFails(client.collection("admin_spaces").doc(listToken1).collection("keys").get());
-  await assertFails(client.collection("admin_spaces").doc(listToken1).collection("blocked").get());
-  await assertSucceeds(client.collection("admin_spaces").doc(listToken2).collection("keys").get());
+  await assertFails(client.collection("v4_admin_spaces").doc(listToken1).collection("keys").get());
+  await assertFails(client.collection("v4_admin_spaces").doc(listToken1).collection("blocked").get());
+  await assertSucceeds(client.collection("v4_admin_spaces").doc(listToken2).collection("keys").get());
 
   // New session1 stays valid
-  await assertSucceeds(client.collection("admin_sessions").doc(session1).get());
+  await assertSucceeds(client.collection("v4_admin_sessions").doc(session1).get());
 });
 
-test("Multi-user custom-day VIP key lifecycle via Password-Admin session", async () => {
+test("V4 Multi-user custom-day VIP key lifecycle via Password-Admin session", async () => {
   const client = deviceDb();
   const past = new Date(Date.now() - 2000);
   const passHash = hashAdminPassword(ADMIN_EMAIL, ["nobita", "@#$", "321"].join(""));
@@ -269,7 +295,7 @@ test("Multi-user custom-day VIP key lifecycle via Password-Admin session", async
 
   // Bootstrap password session
   const b1 = client.batch();
-  b1.set(client.collection("admin_vault").doc("credentials"), {
+  b1.set(client.collection("v4_admin_vault").doc("credentials"), {
     adminEmail: ADMIN_EMAIL,
     passwordHash: passHash,
     listToken,
@@ -277,14 +303,14 @@ test("Multi-user custom-day VIP key lifecycle via Password-Admin session", async
     passwordVersion: 1,
     updatedAt: past,
   });
-  b1.set(client.collection("admin_auth_boxes").doc(boxId), {
+  b1.set(client.collection("v4_admin_auth_boxes").doc(boxId), {
     authBoxId: boxId,
     adminEmail: ADMIN_EMAIL,
     listToken,
     passwordVersion: 1,
     createdAt: past,
   });
-  b1.set(client.collection("admin_sessions").doc(sessionId), {
+  b1.set(client.collection("v4_admin_sessions").doc(sessionId), {
     sessionId,
     deviceId: DEVICE_A,
     deviceName: "Admin Phone",
@@ -300,13 +326,13 @@ test("Multi-user custom-day VIP key lifecycle via Password-Admin session", async
   // Password-Admin creates custom 2-user, 7-day key + writes catalog pointer
   const createOpId = randomHex64();
   const b2 = client.batch();
-  b2.set(client.collection("admin_ops").doc(createOpId), {
+  b2.set(client.collection("v4_admin_ops").doc(createOpId), {
     opId: createOpId,
     sessionId,
     action: "CREATE_KEY",
     createdAt: past,
   });
-  b2.set(client.collection("vip_keys").doc("MULTI-VIP-7D"), {
+  b2.set(client.collection("v4_vip_keys").doc("MULTI-VIP-7D"), {
     active: true,
     deleted: false,
     durationDays: 7,
@@ -319,7 +345,7 @@ test("Multi-user custom-day VIP key lifecycle via Password-Admin session", async
     createdAt: past,
     updatedAt: past,
   });
-  b2.set(client.collection("admin_spaces").doc(listToken).collection("keys").doc("MULTI-VIP-7D"), {
+  b2.set(client.collection("v4_admin_spaces").doc(listToken).collection("keys").doc("MULTI-VIP-7D"), {
     keyId: "MULTI-VIP-7D",
     createdAt: past,
   });
@@ -327,14 +353,14 @@ test("Multi-user custom-day VIP key lifecycle via Password-Admin session", async
 
   // Device A claims slot 1/2 atomically
   const tA = client.batch();
-  tA.set(client.collection("vip_keys").doc("MULTI-VIP-7D").collection("redemptions").doc(DEVICE_A), {
+  tA.set(client.collection("v4_vip_keys").doc("MULTI-VIP-7D").collection("redemptions").doc(DEVICE_A), {
     deviceId: DEVICE_A,
     deviceName: "Redmi Note 12",
     uid: "",
     redeemedAt: past,
     updatedAt: past,
   });
-  tA.update(client.collection("vip_keys").doc("MULTI-VIP-7D"), {
+  tA.update(client.collection("v4_vip_keys").doc("MULTI-VIP-7D"), {
     usedCount: 1,
     used: false,
     usedByUid: "",
@@ -348,14 +374,14 @@ test("Multi-user custom-day VIP key lifecycle via Password-Admin session", async
 
   // Device B claims slot 2/2 atomically -> used becomes true
   const tB = client.batch();
-  tB.set(client.collection("vip_keys").doc("MULTI-VIP-7D").collection("redemptions").doc(DEVICE_B), {
+  tB.set(client.collection("v4_vip_keys").doc("MULTI-VIP-7D").collection("redemptions").doc(DEVICE_B), {
     deviceId: DEVICE_B,
     deviceName: "Samsung Galaxy A54",
     uid: "",
     redeemedAt: past,
     updatedAt: past,
   });
-  tB.update(client.collection("vip_keys").doc("MULTI-VIP-7D"), {
+  tB.update(client.collection("v4_vip_keys").doc("MULTI-VIP-7D"), {
     usedCount: 2,
     used: true,
     usedByUid: "",
@@ -369,14 +395,14 @@ test("Multi-user custom-day VIP key lifecycle via Password-Admin session", async
 
   // Device C CANNOT claim slot 3/2 (maxUsers exceeded!)
   const tC = client.batch();
-  tC.set(client.collection("vip_keys").doc("MULTI-VIP-7D").collection("redemptions").doc(DEVICE_C), {
+  tC.set(client.collection("v4_vip_keys").doc("MULTI-VIP-7D").collection("redemptions").doc(DEVICE_C), {
     deviceId: DEVICE_C,
     deviceName: "Pixel 8",
     uid: "",
     redeemedAt: past,
     updatedAt: past,
   });
-  tC.update(client.collection("vip_keys").doc("MULTI-VIP-7D"), {
+  tC.update(client.collection("v4_vip_keys").doc("MULTI-VIP-7D"), {
     usedCount: 3,
     used: true,
     usedByUid: "",
@@ -389,16 +415,15 @@ test("Multi-user custom-day VIP key lifecycle via Password-Admin session", async
   await assertFails(tC.commit());
 
   // Password-Admin can list capability-scoped catalog
-  await assertSucceeds(client.collection("admin_spaces").doc(listToken).collection("keys").get());
+  await assertSucceeds(client.collection("v4_admin_spaces").doc(listToken).collection("keys").get());
 });
 
-test("Free VIP Post (app_posts/vip_free) allows verified admin publish and public read; rejects javascript: URL or public write", async () => {
+test("V4 Free VIP Post (v4_app_posts/vip_free) allows admin publish and public get", async () => {
   const client = deviceDb();
   const past = new Date(Date.now() - 1000);
 
-  // Public cannot write post
   await assertFails(
-    client.collection("app_posts").doc("vip_free").set({
+    client.collection("v4_app_posts").doc("vip_free").set({
       enabled: true,
       title: "vip key free",
       content: "FREE-KEY",
@@ -407,9 +432,8 @@ test("Free VIP Post (app_posts/vip_free) allows verified admin publish and publi
     })
   );
 
-  // Invalid javascript: linkUrl rejected even for admin
   await assertFails(
-    adminDb().collection("app_posts").doc("vip_free").set({
+    adminDb().collection("v4_app_posts").doc("vip_free").set({
       enabled: true,
       title: "vip key free",
       content: "FREE-KEY",
@@ -418,9 +442,8 @@ test("Free VIP Post (app_posts/vip_free) allows verified admin publish and publi
     })
   );
 
-  // Google Admin publishes valid post + link
   await assertSucceeds(
-    adminDb().collection("app_posts").doc("vip_free").set({
+    adminDb().collection("v4_app_posts").doc("vip_free").set({
       enabled: true,
       title: "vip key free",
       content: "Use key: FREE-7D-PRO",
@@ -429,42 +452,16 @@ test("Free VIP Post (app_posts/vip_free) allows verified admin publish and publi
     })
   );
 
-  // Public can read post by doc ID
-  await assertSucceeds(client.collection("app_posts").doc("vip_free").get());
-  await assertFails(client.collection("app_posts").get());
+  await assertSucceeds(client.collection("v4_app_posts").doc("vip_free").get());
+  await assertFails(client.collection("v4_app_posts").get());
 });
 
-test("Device presence enforces valid ID, bounded list, and atomic live counter", async () => {
-  const past = new Date(Date.now() - 1500);
-  const client = deviceDb();
-
-  const batch = client.batch();
-  batch.set(client.collection("device_presence").doc(DEVICE_A), {
-    deviceId: DEVICE_A,
-    deviceName: "Xiaomi Redmi Note 12 (Android 13)",
-    vipActive: false,
-    sessionState: "IDLE",
-    lastSeen: past,
-    createdAt: past,
-  });
-  batch.set(client.collection("app_stats").doc("live"), {
-    onlineCount: 1,
-    lastDeviceId: DEVICE_A,
-    updatedAt: past,
-  });
-  await assertSucceeds(batch.commit());
-
-  await assertSucceeds(client.collection("device_presence").limit(100).get());
-  await assertFails(client.collection("device_presence").get());
-  await assertSucceeds(adminDb().collection("device_presence").get());
-});
-
-test("Global app_config enforces safe forceUpdateUrl, terminalInputLocked, and rejects public write", async () => {
+test("V4 Global app_config enforces safe forceUpdateUrl, hourly keys, and rejects public write", async () => {
   const client = deviceDb();
   const past = new Date(Date.now() - 1000);
 
   await assertFails(
-    client.collection("app_config").doc("global").set({
+    client.collection("v4_app_config").doc("global").set({
       maintenanceMode: false,
       vipOnlyLaunch: false,
       terminalInputLocked: true,
@@ -475,7 +472,7 @@ test("Global app_config enforces safe forceUpdateUrl, terminalInputLocked, and r
   );
 
   await assertFails(
-    adminDb().collection("app_config").doc("global").set({
+    adminDb().collection("v4_app_config").doc("global").set({
       maintenanceMode: false,
       vipOnlyLaunch: false,
       terminalInputLocked: false,
@@ -486,7 +483,7 @@ test("Global app_config enforces safe forceUpdateUrl, terminalInputLocked, and r
   );
 
   await assertSucceeds(
-    adminDb().collection("app_config").doc("global").set({
+    adminDb().collection("v4_app_config").doc("global").set({
       maintenanceMode: false,
       maintenanceMessage: "Scheduled upgrade at midnight",
       vipOnlyLaunch: true,
@@ -515,7 +512,7 @@ test("Global app_config enforces safe forceUpdateUrl, terminalInputLocked, and r
       macro1Command: "1",
       macro2Label: "Status",
       macro2Command: "2",
-      showLiveCounter: true,
+      showLiveCounter: false,
       allowFloatingWindow: true,
       showQuickMacros: true,
       showDeleteAccountBtn: false,
@@ -526,9 +523,8 @@ test("Global app_config enforces safe forceUpdateUrl, terminalInputLocked, and r
     })
   );
 
-  // Hourly key creation (e.g., 3 hours) & invalid 0-hour key rejection
   await assertSucceeds(
-    adminDb().collection("vip_keys").doc("HOURLY-3H-VIP").set({
+    adminDb().collection("v4_vip_keys").doc("HOURLY-3H-VIP").set({
       active: true,
       deleted: false,
       durationDays: 1,
@@ -542,7 +538,7 @@ test("Global app_config enforces safe forceUpdateUrl, terminalInputLocked, and r
     })
   );
   await assertFails(
-    adminDb().collection("vip_keys").doc("BAD-0H-VIP").set({
+    adminDb().collection("v4_vip_keys").doc("BAD-0H-VIP").set({
       active: true,
       deleted: false,
       durationDays: 1,
@@ -555,24 +551,22 @@ test("Global app_config enforces safe forceUpdateUrl, terminalInputLocked, and r
     })
   );
 
-  // Invalid customization bounds must fail
   await assertFails(
-    adminDb().collection("app_config").doc("global").set({
+    adminDb().collection("v4_app_config").doc("global").set({
       lightingMode: "ULTRA_MEGA_INVALID",
       terminalFontSizeSp: 99,
       updatedAt: past,
     })
   );
 
-  await assertSucceeds(client.collection("app_config").doc("global").get());
+  await assertSucceeds(client.collection("v4_app_config").doc("global").get());
 });
 
-test("Brute-force lockout: 5 failed attempts lock device and block admin_sessions creation until Admin unlocks", async () => {
+test("V4 Brute-force lockout: 5 failed attempts lock device and block v4_admin_sessions until Admin unlocks", async () => {
   const client = deviceDb();
   const past = new Date(Date.now() - 2000);
-  const lockoutRef = client.collection("admin_lockouts").doc(DEVICE_A);
+  const lockoutRef = client.collection("v4_admin_lockouts").doc(DEVICE_A);
 
-  // Cannot create forged lockout with failedAttempts != 1 or locked == true
   await assertFails(
     lockoutRef.set({
       deviceId: DEVICE_A,
@@ -586,7 +580,6 @@ test("Brute-force lockout: 5 failed attempts lock device and block admin_session
     })
   );
 
-  // Attempt 1 (valid create)
   await assertSucceeds(
     lockoutRef.set({
       deviceId: DEVICE_A,
@@ -600,7 +593,6 @@ test("Brute-force lockout: 5 failed attempts lock device and block admin_session
     })
   );
 
-  // Attempts 2..4 increment cleanly
   for (let count = 2; count <= 4; count++) {
     await assertSucceeds(
       lockoutRef.update({
@@ -614,7 +606,6 @@ test("Brute-force lockout: 5 failed attempts lock device and block admin_session
     );
   }
 
-  // Attempt 5 must set locked: true (setting locked: false at attempt 5 is rejected)
   await assertFails(
     lockoutRef.update({
       deviceName: "Attacker Phone",
@@ -638,7 +629,6 @@ test("Brute-force lockout: 5 failed attempts lock device and block admin_session
     })
   );
 
-  // Non-admin attacker CANNOT self-unlock or reset counter!
   await assertFails(
     lockoutRef.update({
       deviceName: "Attacker Phone",
@@ -650,11 +640,10 @@ test("Brute-force lockout: 5 failed attempts lock device and block admin_session
     })
   );
 
-  // Locked device CANNOT create an admin_sessions doc even with the REAL password hash!
   const realHash = hashAdminPassword(ADMIN_EMAIL, ["nobita", "@#$", "321"].join(""));
   const blockedSessionId = randomHex64();
   await assertFails(
-    client.collection("admin_sessions").doc(blockedSessionId).set({
+    client.collection("v4_admin_sessions").doc(blockedSessionId).set({
       sessionId: blockedSessionId,
       deviceId: DEVICE_A,
       deviceName: "Attacker Phone",
@@ -667,9 +656,8 @@ test("Brute-force lockout: 5 failed attempts lock device and block admin_session
     })
   );
 
-  // Real Admin unlocks the device -> login succeeds again
   await assertSucceeds(
-    adminDb().collection("admin_lockouts").doc(DEVICE_A).update({
+    adminDb().collection("v4_admin_lockouts").doc(DEVICE_A).update({
       deviceName: "Attacker Phone",
       failedAttempts: 0,
       locked: false,
@@ -680,7 +668,7 @@ test("Brute-force lockout: 5 failed attempts lock device and block admin_session
   );
 
   await assertSucceeds(
-    client.collection("admin_sessions").doc(blockedSessionId).set({
+    client.collection("v4_admin_sessions").doc(blockedSessionId).set({
       sessionId: blockedSessionId,
       deviceId: DEVICE_A,
       deviceName: "Attacker Phone",
@@ -694,4 +682,60 @@ test("Brute-force lockout: 5 failed attempts lock device and block admin_session
   );
 });
 
+test("V4 User Directory (v4_app_users): device check-in, immutable firstSeenAt, limit(150) single query, unlimited list denied", async () => {
+  const client = deviceDb();
+  const firstSeen = new Date(Date.now() - 5000);
+  const laterSeen = new Date(Date.now() - 1000);
 
+  // Invalid short deviceId rejected
+  await assertFails(
+    client.collection("v4_app_users").doc("short_id").set({
+      deviceId: "short_id",
+      deviceName: "Bad Device",
+      appVersion: "4.0",
+      vipActive: false,
+      firstSeenAt: firstSeen,
+      lastSeenAt: firstSeen,
+    })
+  );
+
+  // Valid device check-in succeeds
+  const docRef = client.collection("v4_app_users").doc(DEVICE_A);
+  await assertSucceeds(
+    docRef.set({
+      deviceId: DEVICE_A,
+      deviceName: "Honor X9b (Android 14)",
+      appVersion: "4.0",
+      vipActive: false,
+      firstSeenAt: firstSeen,
+      lastSeenAt: firstSeen,
+    })
+  );
+
+  // Mutating firstSeenAt or adding arbitrary fields fails
+  await assertFails(
+    docRef.update({
+      deviceName: "Honor X9b (Android 14)",
+      appVersion: "4.0",
+      vipActive: true,
+      firstSeenAt: laterSeen,
+      lastSeenAt: laterSeen,
+    })
+  );
+
+  // Updating vipActive + lastSeenAt while keeping firstSeenAt immutable succeeds
+  await assertSucceeds(
+    docRef.update({
+      deviceName: "Honor X9b (Android 14)",
+      appVersion: "4.0",
+      vipActive: true,
+      lastSeenAt: laterSeen,
+    })
+  );
+
+  // Unlimited non-admin list is denied; limit(150) single-query succeeds
+  await assertFails(client.collection("v4_app_users").get());
+  await assertSucceeds(
+    client.collection("v4_app_users").orderBy("lastSeenAt", "desc").limit(150).get()
+  );
+});

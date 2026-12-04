@@ -1,39 +1,8 @@
 {
   "entities": {
-    "UserProfile": {
-      "title": "UserProfile",
-      "description": "Authenticated admin/member profile bound to Firebase Auth UID.",
-      "type": "object",
-      "properties": {
-        "userId": { "type": "string", "description": "Firebase Auth UID matching document ID." },
-        "email": { "type": "string", "description": "User email address from Google Sign-In (owner/admin readable only)." },
-        "displayName": { "type": "string", "description": "User display name." },
-        "deviceId": { "type": "string", "description": "SHA-256 hardware-derived device shield ID." },
-        "activeVipKey": { "type": "string", "description": "Currently bound VIP key document ID, or empty string." },
-        "serverClockAt": { "type": "string", "format": "date-time", "description": "Server timestamp written via FieldValue.serverTimestamp()." },
-        "createdAt": { "type": "string", "format": "date-time", "description": "Immutable creation server timestamp." },
-        "updatedAt": { "type": "string", "format": "date-time", "description": "Last update server timestamp." }
-      },
-      "required": ["userId", "deviceId", "serverClockAt", "createdAt", "updatedAt"]
-    },
-    "DeviceProfile": {
-      "title": "DeviceProfile",
-      "description": "Device-shield keyed state storing device name, bound VIP key reference, and server timestamp clock probe (no PII).",
-      "type": "object",
-      "properties": {
-        "deviceId": { "type": "string", "description": "64-char SHA-256 hardware-derived device shield ID matching document ID." },
-        "deviceName": { "type": "string", "description": "Human-readable phone manufacturer, model, and OS version." },
-        "activeVipKey": { "type": "string", "description": "Currently bound VIP key document ID, or empty string." },
-        "lastOpId": { "type": "string", "description": "Optional admin operation verification token." },
-        "serverClockAt": { "type": "string", "format": "date-time", "description": "Server timestamp written via FieldValue.serverTimestamp() for clock sync." },
-        "createdAt": { "type": "string", "format": "date-time", "description": "Immutable creation server timestamp." },
-        "updatedAt": { "type": "string", "format": "date-time", "description": "Last update server timestamp." }
-      },
-      "required": ["deviceId", "deviceName", "serverClockAt", "createdAt", "updatedAt"]
-    },
     "VipKey": {
       "title": "VipKey",
-      "description": "Admin-managed multi-user / multi-day VIP access key with server-enforced slot cap and duration.",
+      "description": "V4 admin-managed multi-user / multi-hour VIP access key with server-enforced slot cap.",
       "type": "object",
       "properties": {
         "active": { "type": "boolean", "description": "Whether the key is enabled by Admin." },
@@ -57,7 +26,7 @@
     },
     "VipKeyRedemption": {
       "title": "VipKeyRedemption",
-      "description": "Per-device redemption record under /vip_keys/{keyId}/redemptions/{deviceId} ensuring 1 slot per device and fair countdown.",
+      "description": "Per-device redemption record under /v4_vip_keys/{keyId}/redemptions/{deviceId} ensuring 1 slot per device.",
       "type": "object",
       "properties": {
         "deviceId": { "type": "string", "description": "64-char SHA-256 device shield ID matching document ID." },
@@ -68,24 +37,9 @@
       },
       "required": ["deviceId", "deviceName", "redeemedAt", "updatedAt"]
     },
-    "DevicePresence": {
-      "title": "DevicePresence",
-      "description": "Live non-PII device heartbeat document representing active app sessions and phone model names.",
-      "type": "object",
-      "properties": {
-        "deviceId": { "type": "string", "description": "64-char SHA-256 device shield ID matching document ID." },
-        "deviceName": { "type": "string", "description": "Phone model and OS label shown in Admin live console." },
-        "vipActive": { "type": "boolean", "description": "Whether the active device has unlocked VIP mode." },
-        "sessionState": { "type": "string", "description": "Current runtime state (IDLE, INSTALLING, RUNNING, STOPPED, ERROR)." },
-        "lastOpId": { "type": "string", "description": "Optional admin operation token when Admin revokes VIP." },
-        "lastSeen": { "type": "string", "format": "date-time", "description": "Heartbeat timestamp written via FieldValue.serverTimestamp()." },
-        "createdAt": { "type": "string", "format": "date-time", "description": "Immutable session presence start timestamp." }
-      },
-      "required": ["deviceId", "deviceName", "vipActive", "sessionState", "lastSeen", "createdAt"]
-    },
     "BlockedDevice": {
       "title": "BlockedDevice",
-      "description": "Admin-controlled device ban record preventing blocked devices from running sessions.",
+      "description": "V4 admin-controlled device ban record preventing blocked devices from running VIP or activating keys.",
       "type": "object",
       "properties": {
         "deviceId": { "type": "string", "description": "64-char SHA-256 device shield ID matching document ID." },
@@ -97,18 +51,6 @@
         "updatedAt": { "type": "string", "format": "date-time", "description": "Last modification timestamp." }
       },
       "required": ["deviceId", "deviceName", "blocked", "blockedAt", "updatedAt"]
-    },
-    "AppLiveStats": {
-      "title": "AppLiveStats",
-      "description": "Aggregated non-PII live user counter document at /app_stats/live.",
-      "type": "object",
-      "properties": {
-        "onlineCount": { "type": "integer", "description": "Current active online user count (>= 0)." },
-        "lastDeviceId": { "type": "string", "description": "Last device ID that incremented/decremented the counter." },
-        "lastOpId": { "type": "string", "description": "Optional admin op ID when reconciling counter." },
-        "updatedAt": { "type": "string", "format": "date-time", "description": "Server timestamp of latest update." }
-      },
-      "required": ["onlineCount", "updatedAt"]
     },
     "AdminRecord": {
       "title": "AdminRecord",
@@ -139,7 +81,7 @@
     },
     "GlobalAppConfig": {
       "title": "GlobalAppConfig",
-      "description": "Admin-controlled global runtime, security, branding, and terminal customization configuration.",
+      "description": "V4 admin-controlled global runtime, security, branding, and terminal customization configuration (TTL-cached).",
       "type": "object",
       "properties": {
         "maintenanceMode": { "type": "boolean", "description": "When true, pauses normal user execution." },
@@ -170,7 +112,7 @@
         "macro1Command": { "type": "string", "description": "Command sent to stdin by VIP Quick Macro 1." },
         "macro2Label": { "type": "string", "description": "Label of VIP Quick Macro 2 pill." },
         "macro2Command": { "type": "string", "description": "Command sent to stdin by VIP Quick Macro 2." },
-        "showLiveCounter": { "type": "boolean", "description": "Show live online user counter pill in header." },
+        "showLiveCounter": { "type": "boolean", "description": "Legacy toggle kept for config parity (offline in V4)." },
         "allowFloatingWindow": { "type": "boolean", "description": "Allow floating picture-in-picture terminal window." },
         "showQuickMacros": { "type": "boolean", "description": "Show quick macro command pills in VIP command deck." },
         "showDeleteAccountBtn": { "type": "boolean", "description": "Show delete accounts button in console bar." },
@@ -184,7 +126,7 @@
     },
     "VipFreePost": {
       "title": "VipFreePost",
-      "description": "Admin-published free VIP post & optional external link displayed in the VIP dialog under 'vip key free' with a 'goo' link button.",
+      "description": "V4 admin-published free VIP post & optional external link loaded on demand in VIP dialog.",
       "type": "object",
       "properties": {
         "enabled": { "type": "boolean", "description": "Whether the free VIP post option is active for users." },
@@ -198,13 +140,13 @@
     },
     "AdminVaultCredentials": {
       "title": "AdminVaultCredentials",
-      "description": "Write-only/rule-verified online admin password vault (/admin_vault/credentials) with zero public read access.",
+      "description": "Write-only/rule-verified online admin password vault (/v4_admin_vault/credentials).",
       "type": "object",
       "properties": {
         "adminEmail": { "type": "string", "description": "Canonical admin Gmail address." },
         "passwordHash": { "type": "string", "description": "64-hex SHA-256 hash of domain-separated admin password." },
         "listToken": { "type": "string", "description": "256-bit hex capability token rotated on password change." },
-        "authBoxId": { "type": "string", "description": "64-hex lookup key matching /admin_auth_boxes/{authBoxId}." },
+        "authBoxId": { "type": "string", "description": "64-hex lookup key matching /v4_admin_auth_boxes/{authBoxId}." },
         "passwordVersion": { "type": "integer", "description": "Monotonic version incremented on password change." },
         "lastOpId": { "type": "string", "description": "Admin operation ID authorizing rotation." },
         "updatedAt": { "type": "string", "format": "date-time", "description": "Last credential update timestamp." }
@@ -213,7 +155,7 @@
     },
     "AdminAuthBox": {
       "title": "AdminAuthBox",
-      "description": "Password-derived capability box readable only if caller knows the exact 256-bit SHA-256 authBoxId.",
+      "description": "Password-derived capability box readable only if caller knows exact SHA-256 authBoxId.",
       "type": "object",
       "properties": {
         "authBoxId": { "type": "string", "description": "64-hex box ID matching document ID." },
@@ -259,7 +201,7 @@
     },
     "AdminKeyCatalogItem": {
       "title": "AdminKeyCatalogItem",
-      "description": "Catalog pointer under /admin_spaces/{listToken}/keys/{keyId}.",
+      "description": "Catalog pointer under /v4_admin_spaces/{listToken}/keys/{keyId}.",
       "type": "object",
       "properties": {
         "keyId": { "type": "string", "description": "VIP key document ID." },
@@ -269,79 +211,85 @@
     },
     "AdminBlockedCatalogItem": {
       "title": "AdminBlockedCatalogItem",
-      "description": "Catalog pointer under /admin_spaces/{listToken}/blocked/{deviceId}.",
+      "description": "Catalog pointer under /v4_admin_spaces/{listToken}/blocked/{deviceId}.",
       "type": "object",
       "properties": {
         "deviceId": { "type": "string", "description": "Blocked device ID." },
         "createdAt": { "type": "string", "format": "date-time", "description": "Server timestamp." }
       },
       "required": ["deviceId", "createdAt"]
+    },
+    "AppUser": {
+      "title": "AppUser",
+      "description": "Quota-safe per-device user directory record checked in at most once every 12h and read by Admin once every 2.5h.",
+      "type": "object",
+      "properties": {
+        "deviceId": { "type": "string", "description": "64-char SHA-256 anonymized device shield ID." },
+        "deviceName": { "type": "string", "description": "Readable phone model and OS label." },
+        "appVersion": { "type": "string", "description": "Installed app version name." },
+        "vipActive": { "type": "boolean", "description": "Whether device currently has an active VIP grant." },
+        "firstSeenAt": { "type": "string", "format": "date-time", "description": "Immutable first registration timestamp." },
+        "lastSeenAt": { "type": "string", "format": "date-time", "description": "Latest check-in timestamp." }
+      },
+      "required": ["deviceId", "deviceName", "appVersion", "vipActive", "firstSeenAt", "lastSeenAt"]
     }
   },
   "firestore": {
-    "/users/{userId}": {
-      "schema": { "$ref": "#/entities/UserProfile" },
-      "description": "Authenticated user/admin profile state."
-    },
-    "/device_profiles/{deviceId}": {
-      "schema": { "$ref": "#/entities/DeviceProfile" },
-      "description": "Device-shield profiles storing device model name, active VIP key, and server clock probe."
-    },
-    "/vip_keys/{keyId}": {
+    "/v4_vip_keys/{keyId}": {
       "schema": { "$ref": "#/entities/VipKey" },
-      "description": "Admin-managed VIP access keys supporting custom multi-user capacity and multi-day expiry."
+      "description": "V4 admin-managed VIP access keys."
     },
-    "/vip_keys/{keyId}/redemptions/{deviceId}": {
+    "/v4_vip_keys/{keyId}/redemptions/{deviceId}": {
       "schema": { "$ref": "#/entities/VipKeyRedemption" },
-      "description": "Per-device redemption record enforcing 1 slot per unique device and independent expiration."
+      "description": "Per-device redemption record enforcing 1 slot per unique device."
     },
-    "/device_presence/{deviceId}": {
-      "schema": { "$ref": "#/entities/DevicePresence" },
-      "description": "Live device heartbeat entries with real device names for Admin monitoring."
-    },
-    "/blocked_devices/{deviceId}": {
+    "/v4_blocked_devices/{deviceId}": {
       "schema": { "$ref": "#/entities/BlockedDevice" },
-      "description": "Admin-managed blocked device list."
+      "description": "V4 admin-managed blocked device list."
     },
-    "/app_stats/{statId}": {
-      "schema": { "$ref": "#/entities/AppLiveStats" },
-      "description": "Aggregated non-PII live online counter at statId='live'."
-    },
-    "/app_config/{configId}": {
+    "/v4_app_config/{configId}": {
       "schema": { "$ref": "#/entities/GlobalAppConfig" },
-      "description": "Global app configuration document at configId='global'."
+      "description": "V4 global app configuration document at configId='global'."
     },
-    "/app_posts/{postId}": {
+    "/v4_app_posts/{postId}": {
       "schema": { "$ref": "#/entities/VipFreePost" },
-      "description": "Admin-published free VIP post and optional link at postId='vip_free'."
+      "description": "V4 admin-published free VIP post at postId='vip_free'."
     },
-    "/admins/{adminUid}": {
+    "/v4_admins/{adminUid}": {
       "schema": { "$ref": "#/entities/AdminRecord" },
-      "description": "Console-managed admin allowlist documents."
+      "description": "V4 console-managed admin allowlist documents."
     },
-    "/admin_vault/{vaultId}": {
+    "/v4_admin_lockouts/{deviceId}": {
+      "schema": { "$ref": "#/entities/AdminLockout" },
+      "description": "V4 brute-force lockout records after 5 failed Admin login attempts."
+    },
+    "/v4_admin_vault/{vaultId}": {
       "schema": { "$ref": "#/entities/AdminVaultCredentials" },
-      "description": "Server-side only online admin credentials document at vaultId='credentials'."
+      "description": "V4 server-only online admin credentials at vaultId='credentials'."
     },
-    "/admin_auth_boxes/{authBoxId}": {
+    "/v4_admin_auth_boxes/{authBoxId}": {
       "schema": { "$ref": "#/entities/AdminAuthBox" },
-      "description": "Password-derived lookup boxes keyed by SHA-256 hash."
+      "description": "V4 password-derived lookup boxes keyed by SHA-256 hash."
     },
-    "/admin_sessions/{sessionId}": {
+    "/v4_admin_sessions/{sessionId}": {
       "schema": { "$ref": "#/entities/AdminSession" },
-      "description": "Active admin session records invalidated automatically on password rotation."
+      "description": "V4 active admin session records invalidated automatically on password rotation."
     },
-    "/admin_ops/{opId}": {
+    "/v4_admin_ops/{opId}": {
       "schema": { "$ref": "#/entities/AdminOp" },
-      "description": "Write-only atomic authorization proof documents for admin actions."
+      "description": "V4 write-only atomic authorization proof documents for admin actions."
     },
-    "/admin_spaces/{listToken}/keys/{keyId}": {
+    "/v4_admin_spaces/{listToken}/keys/{keyId}": {
       "schema": { "$ref": "#/entities/AdminKeyCatalogItem" },
-      "description": "Private capability-scoped index of VIP key IDs for Password-Admin."
+      "description": "V4 private capability-scoped index of VIP key IDs for Password-Admin."
     },
-    "/admin_spaces/{listToken}/blocked/{deviceId}": {
+    "/v4_admin_spaces/{listToken}/blocked/{deviceId}": {
       "schema": { "$ref": "#/entities/AdminBlockedCatalogItem" },
-      "description": "Private capability-scoped index of blocked device IDs for Password-Admin."
+      "description": "V4 private capability-scoped index of blocked device IDs for Password-Admin."
+    },
+    "/v4_app_users/{deviceId}": {
+      "schema": { "$ref": "#/entities/AppUser" },
+      "description": "V4 quota-safe per-device user directory with 12h client check-in and 2.5h Admin 1-query cache."
     }
   }
 }

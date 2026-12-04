@@ -24,6 +24,7 @@ import androidx.compose.material.icons.filled.Search
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -49,8 +50,10 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.firebase.AdminLockoutRecord
+import com.example.firebase.AppUserRecord
 import com.example.firebase.BlockedDeviceRecord
-import com.example.firebase.DevicePresenceRecord
+import com.example.firebase.LocalVipVaultStore
+import com.example.firebase.VipKeyRecord
 import com.example.ui.theme.DeepGoldSurface
 import com.example.ui.theme.ElectricCyan
 import com.example.ui.theme.JetBrainsMonoFamily
@@ -58,17 +61,22 @@ import com.example.ui.theme.NeonEmerald
 import com.example.ui.theme.RoyalGold
 import com.example.ui.theme.SignalAmber
 import com.example.ui.theme.SignalCrimson
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 
 @Composable
 internal fun AdminLiveDevicesTab(
-  liveUserCount: Int,
   myDeviceId: String,
-  onlineDevices: List<DevicePresenceRecord>,
+  adminUsers: List<AppUserRecord>,
+  usersLastSyncedMs: Long,
+  adminKeys: List<VipKeyRecord>,
   blockedDevices: List<BlockedDeviceRecord>,
   adminLockouts: List<AdminLockoutRecord>,
-  serverClockOffsetMs: Long,
-  onReconcileLiveCount: () -> Unit,
-  onRevokeDeviceVip: (String, String) -> Unit,
+  isSyncing: Boolean,
+  onSyncAll: () -> Unit,
+  onForceSyncUsers: () -> Unit,
+  onRevokeVipKey: (String) -> Unit,
   onBlockDevice: (String, String, String) -> Unit,
   onUnblockDevice: (String, String) -> Unit,
   onUnlockAdminLockout: (String, String) -> Unit,
@@ -77,23 +85,46 @@ internal fun AdminLiveDevicesTab(
   val context = LocalContext.current
   var subTab by remember { mutableIntStateOf(0) }
   var deviceSearch by remember { mutableStateOf("") }
+  var userFilter by remember { mutableIntStateOf(0) }
   var deviceFilter by remember { mutableIntStateOf(0) }
   var pendingBlockTarget by remember { mutableStateOf<Pair<String, String>?>(null) }
   var blockReasonInput by remember { mutableStateOf("Blocked by Admin") }
   val blockedIds = remember(blockedDevices) { blockedDevices.map { it.deviceId }.toSet() }
   val lockedCount = remember(adminLockouts) { adminLockouts.count { it.locked } }
 
-  val filteredOnline = remember(onlineDevices, deviceSearch, deviceFilter) {
+  val filteredUsers = remember(adminUsers, deviceSearch, userFilter) {
     val q = deviceSearch.trim()
-    onlineDevices.filter { dev ->
-      val passesFilter = when (deviceFilter) {
-        1 -> dev.vipActive
-        2 -> dev.sessionState == "RUNNING" || dev.sessionState == "INSTALLING"
+    adminUsers.filter { user ->
+      val passesFilter = when (userFilter) {
+        1 -> user.vipActive
+        2 -> !user.vipActive
         else -> true
       }
       val passesSearch = q.isEmpty() ||
-        dev.deviceName.contains(q, ignoreCase = true) ||
-        dev.deviceId.contains(q, ignoreCase = true)
+        user.deviceName.contains(q, ignoreCase = true) ||
+        user.deviceId.contains(q, ignoreCase = true) ||
+        user.appVersion.contains(q, ignoreCase = true)
+      passesFilter && passesSearch
+    }
+  }
+
+  val activatedKeys = remember(adminKeys) {
+    adminKeys.filter { it.effectiveUsedCount > 0 || it.usedByDeviceId.isNotBlank() }
+  }
+
+  val filteredActivated = remember(activatedKeys, deviceSearch, deviceFilter) {
+    val q = deviceSearch.trim()
+    activatedKeys.filter { key ->
+      val passesFilter = when (deviceFilter) {
+        1 -> key.active
+        2 -> !key.active || key.isSlotsExhausted
+        else -> true
+      }
+      val passesSearch = q.isEmpty() ||
+        key.id.contains(q, ignoreCase = true) ||
+        key.usedByDeviceName.contains(q, ignoreCase = true) ||
+        key.usedByDeviceId.contains(q, ignoreCase = true) ||
+        key.note.contains(q, ignoreCase = true)
       passesFilter && passesSearch
     }
   }
@@ -129,19 +160,25 @@ internal fun AdminLiveDevicesTab(
   Column(modifier = Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
     Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
       Row(modifier = Modifier.weight(1f).horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-        DeviceSubTabChip("Online ($liveUserCount)", subTab == 0, NeonEmerald) { subTab = 0 }
-        DeviceSubTabChip("Blocked (${blockedDevices.size})", subTab == 1, SignalCrimson) { subTab = 1 }
-        DeviceSubTabChip("Lockouts ($lockedCount)", subTab == 2, SignalAmber, Modifier.testTag("admin_lockouts_subtab")) { subTab = 2 }
+        DeviceSubTabChip("Users (${adminUsers.size})", subTab == 0, ElectricCyan, Modifier.testTag("admin_users_subtab")) { subTab = 0 }
+        DeviceSubTabChip("Activated Keys (${activatedKeys.size})", subTab == 1, NeonEmerald) { subTab = 1 }
+        DeviceSubTabChip("Blocked (${blockedDevices.size})", subTab == 2, SignalCrimson) { subTab = 2 }
+        DeviceSubTabChip("Lockouts ($lockedCount)", subTab == 3, SignalAmber, Modifier.testTag("admin_lockouts_subtab")) { subTab = 3 }
       }
       Spacer(modifier = Modifier.width(6.dp))
       OutlinedButton(
-        onClick = onReconcileLiveCount,
+        onClick = onSyncAll,
+        enabled = !isSyncing,
         shape = RoundedCornerShape(999.dp),
         contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
         border = BorderStroke(1.dp, NeonEmerald.copy(alpha = 0.5f)),
         colors = ButtonDefaults.outlinedButtonColors(contentColor = NeonEmerald),
       ) {
-        Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(14.dp))
+        if (isSyncing) {
+          CircularProgressIndicator(modifier = Modifier.size(13.dp), strokeWidth = 2.dp, color = NeonEmerald)
+        } else {
+          Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(14.dp))
+        }
         Spacer(modifier = Modifier.width(4.dp))
         Text("Sync", style = MaterialTheme.typography.labelSmall)
       }
@@ -149,18 +186,216 @@ internal fun AdminLiveDevicesTab(
 
     when (subTab) {
       0 -> {
+        Surface(
+          color = ElectricCyan.copy(alpha = 0.08f),
+          shape = RoundedCornerShape(12.dp),
+          border = BorderStroke(1.dp, ElectricCyan.copy(alpha = 0.35f)),
+          modifier = Modifier.fillMaxWidth(),
+        ) {
+          Row(
+            modifier = Modifier
+              .fillMaxWidth()
+              .padding(horizontal = 10.dp, vertical = 8.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+          ) {
+            Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
+              Text(
+                text = "1-Request Cache (2.5h)",
+                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.ExtraBold),
+                color = ElectricCyan,
+              )
+              Text(
+                text = formatUsersCacheStatus(usersLastSyncedMs),
+                fontFamily = JetBrainsMonoFamily,
+                fontSize = 9.5.sp,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+              )
+            }
+            OutlinedButton(
+              onClick = onForceSyncUsers,
+              enabled = !isSyncing,
+              shape = RoundedCornerShape(999.dp),
+              contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+              border = BorderStroke(1.dp, RoyalGold.copy(alpha = 0.65f)),
+              colors = ButtonDefaults.outlinedButtonColors(contentColor = RoyalGold),
+              modifier = Modifier.testTag("admin_force_sync_users_button"),
+            ) {
+              Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(13.dp))
+              Spacer(modifier = Modifier.width(4.dp))
+              Text("Force Sync", style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold))
+            }
+          }
+        }
+
         OutlinedTextField(
           value = deviceSearch,
           onValueChange = { deviceSearch = it },
           singleLine = true,
-          placeholder = { Text("Filter devices by name or Shield ID…", fontSize = 11.sp) },
+          placeholder = { Text("Search phone name, Shield ID, or version…", fontSize = 11.sp) },
+          leadingIcon = { Icon(Icons.Default.Search, contentDescription = null, modifier = Modifier.size(16.dp), tint = ElectricCyan) },
+          textStyle = TextStyle(fontSize = 11.5.sp),
+          shape = RoundedCornerShape(12.dp),
+          modifier = Modifier.fillMaxWidth(),
+        )
+
+        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+          listOf("All", "VIP", "Free").forEachIndexed { idx, label ->
+            val sel = userFilter == idx
+            val chipColor = when (idx) {
+              1 -> RoyalGold
+              2 -> ElectricCyan
+              else -> NeonEmerald
+            }
+            Surface(
+              onClick = { userFilter = idx },
+              shape = RoundedCornerShape(999.dp),
+              color = if (sel) chipColor.copy(alpha = 0.18f) else Color.Transparent,
+              border = BorderStroke(1.dp, if (sel) chipColor else MaterialTheme.colorScheme.outline),
+            ) {
+              Text(
+                text = label,
+                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                color = if (sel) chipColor else MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+              )
+            }
+          }
+        }
+
+        if (filteredUsers.isEmpty()) {
+          Text(
+            text = if (usersLastSyncedMs == 0L) "Tap Force Sync to fetch up to 150 active V4 users in 1 query." else "No V4 users match your filter.",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.padding(vertical = 12.dp),
+          )
+        } else {
+          LazyColumn(modifier = Modifier.fillMaxWidth().weight(1f), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            items(items = filteredUsers, key = { it.deviceId }) { user ->
+              val isThisAdminDevice = user.deviceId.isNotBlank() && user.deviceId == myDeviceId
+              val isAlreadyBlocked = user.deviceId.isNotBlank() && blockedIds.contains(user.deviceId)
+              val labelName = user.deviceName.ifBlank { "Android Device" }
+              val borderTint = when {
+                isAlreadyBlocked -> SignalCrimson.copy(alpha = 0.6f)
+                user.vipActive -> RoyalGold.copy(alpha = 0.5f)
+                else -> ElectricCyan.copy(alpha = 0.34f)
+              }
+
+              Surface(
+                color = MaterialTheme.colorScheme.surfaceContainerLowest,
+                shape = RoundedCornerShape(12.dp),
+                border = BorderStroke(1.dp, borderTint),
+                modifier = Modifier.fillMaxWidth(),
+              ) {
+                Row(
+                  modifier = Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 8.dp),
+                  horizontalArrangement = Arrangement.SpaceBetween,
+                  verticalAlignment = Alignment.CenterVertically,
+                ) {
+                  Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.weight(1f),
+                  ) {
+                    Icon(
+                      imageVector = AppIcons.PhoneAndroid,
+                      contentDescription = null,
+                      tint = when {
+                        isAlreadyBlocked -> SignalCrimson
+                        user.vipActive -> RoyalGold
+                        else -> ElectricCyan
+                      },
+                      modifier = Modifier.size(18.dp),
+                    )
+                    Column(modifier = Modifier.weight(1f)) {
+                      Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                        Text(
+                          text = labelName,
+                          style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
+                          color = MaterialTheme.colorScheme.onSurface,
+                          maxLines = 1,
+                          overflow = TextOverflow.Ellipsis,
+                          modifier = Modifier.weight(1f, fill = false),
+                        )
+                        if (isThisAdminDevice) {
+                          Text("(You)", style = MaterialTheme.typography.labelSmall.copy(fontSize = 9.5.sp), color = NeonEmerald)
+                        }
+                      }
+                      Text(
+                        text = "v${user.appVersion} · ${formatShortTimestamp(user.lastSeenAt?.toDate()?.time ?: 0L)} · ${user.deviceId.take(10).uppercase()}",
+                        fontFamily = JetBrainsMonoFamily,
+                        fontSize = 9.5.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.clickable {
+                          copyAdminText(context, "Device Shield ID", user.deviceId)
+                          onShowNotice("Copied ID for $labelName")
+                        },
+                      )
+                    }
+                  }
+
+                  Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Surface(
+                      color = if (user.vipActive) DeepGoldSurface else ElectricCyan.copy(alpha = 0.12f),
+                      shape = RoundedCornerShape(999.dp),
+                      border = BorderStroke(
+                        1.dp,
+                        if (user.vipActive) RoyalGold.copy(alpha = 0.65f) else ElectricCyan.copy(alpha = 0.45f),
+                      ),
+                    ) {
+                      Text(
+                        text = if (user.vipActive) "VIP" else "FREE",
+                        style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.ExtraBold, fontSize = 9.sp),
+                        color = if (user.vipActive) RoyalGold else ElectricCyan,
+                        modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
+                      )
+                    }
+
+                    if (user.deviceId.isNotBlank() && !isThisAdminDevice) {
+                      IconButton(
+                        onClick = {
+                          if (isAlreadyBlocked) onUnblockDevice(user.deviceId, labelName)
+                          else {
+                            blockReasonInput = "Blocked by Admin"
+                            pendingBlockTarget = user.deviceId to labelName
+                          }
+                        },
+                        modifier = Modifier.size(36.dp),
+                      ) {
+                        Icon(
+                          imageVector = if (isAlreadyBlocked) Icons.Default.CheckCircle else AppIcons.Block,
+                          contentDescription = if (isAlreadyBlocked) "Unblock device" else "Block device",
+                          tint = if (isAlreadyBlocked) NeonEmerald else SignalCrimson,
+                          modifier = Modifier.size(17.dp),
+                        )
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+
+      1 -> {
+        OutlinedTextField(
+          value = deviceSearch,
+          onValueChange = { deviceSearch = it },
+          singleLine = true,
+          placeholder = { Text("Search key ID, device name, or Shield ID…", fontSize = 11.sp) },
           leadingIcon = { Icon(Icons.Default.Search, contentDescription = null, modifier = Modifier.size(16.dp), tint = ElectricCyan) },
           textStyle = TextStyle(fontSize = 11.5.sp),
           shape = RoundedCornerShape(12.dp),
           modifier = Modifier.fillMaxWidth(),
         )
         Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-          listOf("All", "VIP Only", "Running").forEachIndexed { idx, label ->
+          listOf("All", "Active", "Off / Full").forEachIndexed { idx, label ->
             val sel = deviceFilter == idx
             Surface(
               onClick = { deviceFilter = idx },
@@ -172,62 +407,79 @@ internal fun AdminLiveDevicesTab(
             }
           }
         }
-        if (filteredOnline.isEmpty()) {
-          Text("No active devices online right now.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(vertical = 12.dp))
+        if (filteredActivated.isEmpty()) {
+          Text("No activated keys or bound devices found.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(vertical = 12.dp))
         } else {
           LazyColumn(modifier = Modifier.fillMaxWidth().weight(1f), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            items(items = filteredOnline, key = { it.id }) { presence ->
-              val serverNow = System.currentTimeMillis() + serverClockOffsetMs
-              val seenAgoSec = (((serverNow - (presence.lastSeen?.toDate()?.time ?: serverNow))) / 1000L).coerceAtLeast(0L)
-              val isThisAdminDevice = presence.deviceId == myDeviceId
-              val isAlreadyBlocked = blockedIds.contains(presence.deviceId)
-              val labelName = presence.deviceName.ifBlank { "Android Device" }
+            items(items = filteredActivated, key = { it.id }) { keyDoc ->
+              val devId = keyDoc.usedByDeviceId
+              val isThisAdminDevice = devId.isNotBlank() && devId == myDeviceId
+              val isAlreadyBlocked = devId.isNotBlank() && blockedIds.contains(devId)
+              val labelName = keyDoc.usedByDeviceName.ifBlank { "Bound Device" }
 
               Surface(
                 color = MaterialTheme.colorScheme.surfaceContainerLowest,
                 shape = RoundedCornerShape(12.dp),
-                border = BorderStroke(1.dp, when { isAlreadyBlocked -> SignalCrimson.copy(alpha = 0.55f); presence.vipActive -> RoyalGold.copy(alpha = 0.45f); else -> ElectricCyan.copy(alpha = 0.3f) }),
+                border = BorderStroke(
+                  1.dp,
+                  when {
+                    isAlreadyBlocked -> SignalCrimson.copy(alpha = 0.55f)
+                    keyDoc.active -> RoyalGold.copy(alpha = 0.45f)
+                    else -> ElectricCyan.copy(alpha = 0.3f)
+                  },
+                ),
                 modifier = Modifier.fillMaxWidth(),
               ) {
-                Row(modifier = Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 8.dp), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                Row(
+                  modifier = Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 8.dp),
+                  horizontalArrangement = Arrangement.SpaceBetween,
+                  verticalAlignment = Alignment.CenterVertically,
+                ) {
                   Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.weight(1f)) {
-                    Icon(AppIcons.PhoneAndroid, contentDescription = null, tint = if (presence.vipActive) RoyalGold else ElectricCyan, modifier = Modifier.size(18.dp))
+                    Icon(AppIcons.PhoneAndroid, contentDescription = null, tint = if (keyDoc.active) RoyalGold else ElectricCyan, modifier = Modifier.size(18.dp))
                     Column(modifier = Modifier.weight(1f)) {
                       Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
                         Text(labelName, style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold), color = MaterialTheme.colorScheme.onSurface, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f, fill = false))
                         if (isThisAdminDevice) Text("(You)", style = MaterialTheme.typography.labelSmall.copy(fontSize = 9.5.sp), color = NeonEmerald)
                       }
                       Text(
-                        text = "${presence.sessionState} · ${seenAgoSec}s ago · ${presence.deviceId.take(10).uppercase()}",
+                        text = "${keyDoc.id} · ${keyDoc.effectiveUsedCount}/${keyDoc.effectiveMaxUsers} · ${keyDoc.formattedDuration}" +
+                          if (devId.isNotBlank()) " · ${devId.take(10).uppercase()}" else "",
                         style = MaterialTheme.typography.labelSmall.copy(fontSize = 9.5.sp),
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.clickable {
-                          copyAdminText(context, "Device Shield ID", presence.deviceId)
-                          onShowNotice("Copied Shield ID for $labelName")
+                          val clipText = devId.ifBlank { keyDoc.id }
+                          copyAdminText(context, "Device / Key ID", clipText)
+                          onShowNotice("Copied ID for $labelName")
                         },
                       )
                     }
                   }
                   Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                     Surface(
-                      color = if (presence.vipActive) DeepGoldSurface else ElectricCyan.copy(alpha = 0.14f),
+                      color = if (keyDoc.active) DeepGoldSurface else SignalCrimson.copy(alpha = 0.14f),
                       shape = RoundedCornerShape(999.dp),
-                      border = BorderStroke(1.dp, if (presence.vipActive) RoyalGold.copy(alpha = 0.6f) else ElectricCyan.copy(alpha = 0.4f)),
+                      border = BorderStroke(1.dp, if (keyDoc.active) RoyalGold.copy(alpha = 0.6f) else SignalCrimson.copy(alpha = 0.5f)),
                     ) {
-                      Text(if (presence.vipActive) "VIP" else "FREE", style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold, fontSize = 9.sp), color = if (presence.vipActive) RoyalGold else ElectricCyan, modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp))
+                      Text(
+                        text = if (keyDoc.active) "VIP" else "OFF",
+                        style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold, fontSize = 9.sp),
+                        color = if (keyDoc.active) RoyalGold else SignalCrimson,
+                        modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
+                      )
                     }
-                    if (presence.vipActive) {
-                      IconButton(onClick = { onRevokeDeviceVip(presence.deviceId, labelName) }, modifier = Modifier.size(36.dp)) {
-                        Icon(AppIcons.VerifiedUser, contentDescription = "Revoke VIP pass", tint = SignalAmber, modifier = Modifier.size(16.dp))
+                    if (keyDoc.active) {
+                      IconButton(onClick = { onRevokeVipKey(keyDoc.id) }, modifier = Modifier.size(36.dp)) {
+                        Icon(AppIcons.VerifiedUser, contentDescription = "Disable VIP key", tint = SignalAmber, modifier = Modifier.size(16.dp))
                       }
                     }
-                    if (!isThisAdminDevice) {
+                    if (devId.isNotBlank() && !isThisAdminDevice) {
                       IconButton(
                         onClick = {
-                          if (isAlreadyBlocked) onUnblockDevice(presence.deviceId, labelName)
-                          else { blockReasonInput = "Blocked by Admin"; pendingBlockTarget = presence.deviceId to labelName }
+                          if (isAlreadyBlocked) onUnblockDevice(devId, labelName)
+                          else { blockReasonInput = "Blocked by Admin"; pendingBlockTarget = devId to labelName }
                         },
                         modifier = Modifier.size(36.dp),
                       ) {
@@ -242,7 +494,7 @@ internal fun AdminLiveDevicesTab(
         }
       }
 
-      1 -> {
+      2 -> {
         if (blockedDevices.isEmpty()) {
           Text("No blocked devices right now.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(vertical = 12.dp))
         } else {
@@ -321,5 +573,28 @@ private fun DeviceSubTabChip(label: String, selected: Boolean, accent: Color, mo
     modifier = modifier,
   ) {
     Text(label, style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold), color = if (selected) accent else MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp))
+  }
+}
+
+private fun formatUsersCacheStatus(lastSyncedMs: Long): String {
+  if (lastSyncedMs <= 0L) return "Tap Force Sync to load users"
+  val elapsed = (System.currentTimeMillis() - lastSyncedMs).coerceAtLeast(0L)
+  val remaining = (LocalVipVaultStore.USER_DIRECTORY_TTL_MS - elapsed).coerceAtLeast(0L)
+  if (remaining == 0L) return "Cache expired · ready to refresh"
+  val mins = (remaining / 60_000L).toInt()
+  val hrs = mins / 60
+  val remMins = mins % 60
+  return if (hrs > 0) "Next auto-sync in ${hrs}h ${remMins}m" else "Next auto-sync in ${remMins}m"
+}
+
+private fun formatShortTimestamp(epochMs: Long): String {
+  if (epochMs <= 0L) return "Unknown"
+  val diff = (System.currentTimeMillis() - epochMs).coerceAtLeast(0L)
+  val mins = diff / 60_000L
+  return when {
+    mins < 2 -> "Just now"
+    mins < 60 -> "${mins}m ago"
+    mins < 24 * 60 -> "${mins / 60}h ago"
+    else -> SimpleDateFormat("MMM d", Locale.US).format(Date(epochMs))
   }
 }

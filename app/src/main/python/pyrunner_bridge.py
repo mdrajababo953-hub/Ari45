@@ -91,6 +91,12 @@ _AT_HANDLE_PATTERN = re.compile(r'(?<!\w)@([A-Za-z0-9_]{4,32})\b')
 
 _PACKAGE_IMPORT_HINTS = {
     "pycryptodome": "Crypto.Cipher.AES",
+    "markupsafe": "markupsafe",
+    "certifi": "certifi",
+    "requests": "requests",
+    "httpx": "httpx",
+    "aiohttp": "aiohttp",
+    "flask": "flask",
     "google-play-scraper": "google_play_scraper",
     "protobuf-decoder": "protobuf_decoder.protobuf_decoder",
     "protobuf": "google.protobuf",
@@ -102,6 +108,18 @@ _PACKAGE_IMPORT_HINTS = {
     "websocket-client": "websocket",
 }
 
+_CORE_RUNTIME_PACKAGES = (
+    "requests",
+    "httpx",
+    "google-play-scraper",
+    "protobuf-decoder",
+    "protobuf",
+    "aiohttp",
+    "flask",
+)
+_CORE_READY_MARKER = ".core_packages_v4_ok"
+_bootstrap_lock = threading.Lock()
+
 _BLOCKED_BINARY_EXTS = (".so", ".dll", ".dylib", ".exe", ".dex", ".jar", ".apk")
 _EXPECTED_EP_DIGEST = bytes.fromhex(
     "af675b22e3280c7f210f776aa049db00bdbc289d2145508b35dcd3b51626cc8e"
@@ -110,7 +128,7 @@ _LAYER3_ANCHOR_DIGEST = bytes.fromhex(
     "ca0ba5c3cb30db8becdbe5c13af62cfcc5cd8d2d3bb141a145656611d711e9a5"
 )
 _UPDATE_TAG_DIGEST = bytes.fromhex(
-    "865a9817f33f9f52bf3339dced026544d36d9b70d350cf9c49b63d850680e03f"
+    "eb98a1bfa6c2dd964e9f81131b4573fb165463c67a972f3d626b229898d338ec"
 )
 _LAYER3_MIX = bytes.fromhex(
     "399301e2d412531eeece1f4761ffe07e5a45076474e205487ea59d262feb25f0"
@@ -903,9 +921,40 @@ def _is_pkg_installed(pkg_name: str) -> bool:
         return False
 
 
+def _should_skip_env_marker(dep_spec: str) -> bool:
+    if ";" not in dep_spec:
+        return False
+    marker = dep_spec.split(";", 1)[1].lower()
+    if "extra ==" in marker or "extra==" in marker:
+        return True
+    if (
+        "win32" in marker
+        or "os_name == 'nt'" in marker
+        or 'os_name == "nt"' in marker
+        or "platform_system == 'windows'" in marker
+        or 'platform_system == "windows"' in marker
+        or "darwin" in marker
+    ) and "not in" not in marker and "!=" not in marker:
+        return True
+    if "implementation_name" in marker and "pypy" in marker and "!=" not in marker:
+        return True
+    if (
+        'python_version < "3.10"' in marker
+        or "python_version < '3.10'" in marker
+        or 'python_version < "3.11"' in marker
+        or "python_version < '3.11'" in marker
+        or 'python_version < "3.9"' in marker
+        or "python_version < '3.9'" in marker
+        or 'python_version < "3.8"' in marker
+        or "python_version < '3.8'" in marker
+    ):
+        return True
+    return False
+
+
 def _install_pure_wheel(pkg_name: str, extra_pkgs_dir: str, visited: set, depth: int = 0) -> bool:
     norm = pkg_name.lower().replace("_", "-")
-    if norm in visited or depth > 4:
+    if norm in visited or depth > 6:
         return True
     visited.add(norm)
     if _is_pkg_installed(norm):
@@ -917,7 +966,7 @@ def _install_pure_wheel(pkg_name: str, extra_pkgs_dir: str, visited: set, depth:
             meta_url,
             headers={"User-Agent": "Mozilla/5.0", "Accept": "application/json"},
         )
-        with urllib.request.urlopen(req, timeout=14) as resp:
+        with urllib.request.urlopen(req, timeout=16) as resp:
             meta = json.loads(resp.read().decode("utf-8", errors="replace"))
     except Exception:
         return False
@@ -936,7 +985,7 @@ def _install_pure_wheel(pkg_name: str, extra_pkgs_dir: str, visited: set, depth:
 
     try:
         req_w = urllib.request.Request(wheel_url, headers={"User-Agent": "Mozilla/5.0"})
-        with urllib.request.urlopen(req_w, timeout=20) as resp:
+        with urllib.request.urlopen(req_w, timeout=25) as resp:
             whl_bytes = resp.read()
         os.makedirs(extra_pkgs_dir, exist_ok=True)
         dest_real = os.path.realpath(extra_pkgs_dir)
@@ -954,20 +1003,92 @@ def _install_pure_wheel(pkg_name: str, extra_pkgs_dir: str, visited: set, depth:
                 if not out_path.startswith(dest_real + os.sep):
                     continue
                 os.makedirs(os.path.dirname(out_path), exist_ok=True)
-                with zf.open(info, "r") as src, open(out_path, "wb") as dst:
+                with zf.open(info, "r") as src, _orig_builtins_open(out_path, "wb") as dst:
                     shutil.copyfileobj(src, dst)
+        importlib.invalidate_caches()
     except Exception:
         return False
 
     requires_dist = meta.get("info", {}).get("requires_dist") or []
     for dep in requires_dist:
-        if "extra ==" in dep or "extra==" in dep:
+        if _should_skip_env_marker(dep):
             continue
         dep_name = _normalize_pkg_name(dep)
         if dep_name and not _is_pkg_installed(dep_name):
-            _install_pure_wheel(dep_name, extra_pkgs_dir, visited, depth + 1)
+            if not _install_pure_wheel(dep_name, extra_pkgs_dir, visited, depth + 1):
+                return False
 
     return True
+
+
+def _ensure_extra_pkgs_on_path(extra_pkgs_dir: str):
+    if not extra_pkgs_dir:
+        return
+    os.makedirs(extra_pkgs_dir, exist_ok=True)
+    while extra_pkgs_dir in sys.path:
+        sys.path.remove(extra_pkgs_dir)
+    sys.path.insert(0, extra_pkgs_dir)
+    importlib.invalidate_caches()
+
+
+def are_core_packages_ready(extra_pkgs_dir: str) -> bool:
+    if not extra_pkgs_dir:
+        return False
+    _ensure_extra_pkgs_on_path(extra_pkgs_dir)
+    marker_path = os.path.join(extra_pkgs_dir, _CORE_READY_MARKER)
+    if not os.path.isfile(marker_path):
+        return False
+    return all(_is_pkg_installed(pkg) for pkg in _CORE_RUNTIME_PACKAGES)
+
+
+def bootstrap_core_packages(extra_pkgs_dir: str, callback=None) -> str:
+    with _bootstrap_lock:
+        _configure_ssl()
+        _ensure_extra_pkgs_on_path(extra_pkgs_dir)
+        marker_path = os.path.join(extra_pkgs_dir, _CORE_READY_MARKER)
+        total = len(_CORE_RUNTIME_PACKAGES)
+
+        if are_core_packages_ready(extra_pkgs_dir):
+            if callback is not None:
+                try:
+                    callback.onProgress(total, total, "Packages ready")
+                except Exception:
+                    pass
+            return "READY"
+
+        visited = set()
+        all_ok = True
+        for idx, pkg in enumerate(_CORE_RUNTIME_PACKAGES, start=1):
+            if callback is not None:
+                try:
+                    callback.onProgress(idx - 1, total, f"Packages Installing: {pkg} ({idx}/{total})…")
+                except Exception:
+                    pass
+            if not _is_pkg_installed(pkg):
+                if not _install_pure_wheel(pkg, extra_pkgs_dir, visited):
+                    all_ok = False
+                    break
+            if callback is not None:
+                try:
+                    callback.onProgress(idx, total, f"Installed {pkg} ({idx}/{total})")
+                except Exception:
+                    pass
+
+        importlib.invalidate_caches()
+        if all_ok and all(_is_pkg_installed(pkg) for pkg in _CORE_RUNTIME_PACKAGES):
+            try:
+                with _orig_builtins_open(marker_path, "w", encoding="utf-8") as mf:
+                    mf.write("v4\n")
+            except Exception:
+                pass
+            if callback is not None:
+                try:
+                    callback.onProgress(total, total, "Packages ready")
+                except Exception:
+                    pass
+            return "READY"
+
+        return "FAILED"
 
 
 def _check_and_install_requirements(
@@ -976,9 +1097,7 @@ def _check_and_install_requirements(
     stop_evt: threading.Event,
     token: int,
 ) -> bool:
-    if extra_pkgs_dir not in sys.path:
-        sys.path.insert(0, extra_pkgs_dir)
-    os.makedirs(extra_pkgs_dir, exist_ok=True)
+    _ensure_extra_pkgs_on_path(extra_pkgs_dir)
 
     req_path = None
     for root, _, files in os.walk(workspace_dir):

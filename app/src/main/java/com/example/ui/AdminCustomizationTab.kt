@@ -62,7 +62,6 @@ internal fun AdminCustomizationTab(
   var appTitleOverride by remember(globalConfig.appTitleOverride) { mutableStateOf(globalConfig.appTitleOverride) }
   var appSubtitleOverride by remember(globalConfig.appSubtitleOverride) { mutableStateOf(globalConfig.appSubtitleOverride) }
   var compactHeaderMode by remember(globalConfig.compactHeaderMode) { mutableStateOf(globalConfig.compactHeaderMode) }
-  var showLiveCounter by remember(globalConfig.showLiveCounter) { mutableStateOf(globalConfig.showLiveCounter) }
   var terminalFontSizeSp by remember(globalConfig.terminalFontSizeSp) { mutableIntStateOf(globalConfig.terminalFontSizeSp.coerceIn(8, 16)) }
   var maxTerminalLines by remember(globalConfig.maxTerminalLines) { mutableIntStateOf(globalConfig.maxTerminalLines.coerceIn(100, 2000)) }
   var terminalLineSpacing by remember(globalConfig.terminalLineSpacing) { mutableStateOf(globalConfig.terminalLineSpacing.ifBlank { "NORMAL" }) }
@@ -110,7 +109,6 @@ internal fun AdminCustomizationTab(
         modifier = Modifier.fillMaxWidth().testTag("studio_subtitle_input"),
       )
       StudioSwitchRow("Compact Header Mode", "Slim top bar padding & avatar size", compactHeaderMode, { compactHeaderMode = it }, ElectricCyan, Color(0xFF041418))
-      StudioSwitchRow("Show Live Users Counter", "Show online device count badge in header", showLiveCounter, { showLiveCounter = it }, NeonEmerald, Color(0xFF041410))
 
       Surface(
         color = DeepGoldSurface.copy(alpha = 0.65f),
@@ -129,10 +127,8 @@ internal fun AdminCustomizationTab(
               Text(appSubtitleOverride.trim(), style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp), color = ElectricCyan, maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
           }
-          if (showLiveCounter) {
-            Surface(color = NeonEmerald.copy(alpha = 0.16f), shape = RoundedCornerShape(999.dp), border = BorderStroke(0.8.dp, NeonEmerald.copy(alpha = 0.55f))) {
-              Text("PREVIEW · LIVE", style = MaterialTheme.typography.labelSmall.copy(fontSize = 9.sp, fontWeight = FontWeight.Bold), color = NeonEmerald, modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp))
-            }
+          Surface(color = NeonEmerald.copy(alpha = 0.16f), shape = RoundedCornerShape(999.dp), border = BorderStroke(0.8.dp, NeonEmerald.copy(alpha = 0.55f))) {
+            Text("V4 ENGINE", style = MaterialTheme.typography.labelSmall.copy(fontSize = 9.sp, fontWeight = FontWeight.Bold), color = NeonEmerald, modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp))
           }
         }
       }
@@ -226,7 +222,7 @@ internal fun AdminCustomizationTab(
               appTitleOverride = appTitleOverride.trim().take(40),
               appSubtitleOverride = appSubtitleOverride.trim().take(60),
               compactHeaderMode = compactHeaderMode,
-              showLiveCounter = showLiveCounter,
+              showLiveCounter = false,
               terminalFontSizeSp = terminalFontSizeSp.coerceIn(8, 16),
               maxTerminalLines = maxTerminalLines.coerceIn(100, 2000),
               terminalLineSpacing = terminalLineSpacing,

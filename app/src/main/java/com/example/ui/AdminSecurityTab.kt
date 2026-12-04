@@ -60,7 +60,6 @@ import com.example.ui.theme.SignalCrimson
 @Composable
 internal fun AdminSecurityTab(
   vipState: VipAccessState,
-  liveUserCount: Int,
   totalKeysCount: Int,
   openKeysCount: Int,
   blockedDevicesCount: Int,
@@ -93,6 +92,7 @@ internal fun AdminSecurityTab(
         SecurityStatusRow("Admin Email", vipState.adminEmail.ifBlank { "Verified" }, NeonEmerald)
         SecurityStatusRow("Auth Mode", if (vipState.isGoogleAdmin) "Google + Vault" else "Firebase Online Vault", ElectricCyan)
         SecurityStatusRow("Your Device", vipState.deviceName.ifBlank { "Android" }, RoyalGold)
+        SecurityStatusRow("Firebase Quota Mode", "V4 ZERO-LIVE CACHE", NeonEmerald)
         SecurityStatusRow("Local Password in APK", "NONE (0%)", NeonEmerald)
         SecurityStatusRow("Anti-Tamper Shield", "SHA-256 ACTIVE", NeonEmerald)
         SecurityStatusRow("5-Attempt Auto-Lock", "ARMED (Permanent Block)", if (lockedDevicesCount > 0) SignalAmber else NeonEmerald)
@@ -106,7 +106,7 @@ internal fun AdminSecurityTab(
               appendLine("ARIYAN GLORY PRO - SECURITY AUDIT REPORT")
               appendLine("Admin: ${vipState.adminEmail}")
               appendLine("Device: ${vipState.deviceName} (${vipState.deviceShieldId.take(12).uppercase()})")
-              appendLine("Online Devices: $liveUserCount")
+              appendLine("Telemetry Mode: V4 On-Demand (0 Live Listeners)")
               appendLine("VIP Keys: $openKeysCount open / $totalKeysCount total")
               appendLine("Blocked Devices: $blockedDevicesCount")
               appendLine("Admin Intruder Lockouts: $lockedDevicesCount")

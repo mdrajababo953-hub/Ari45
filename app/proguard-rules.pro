@@ -7,6 +7,10 @@
     public *;
 }
 
+-keep class com.example.python.PythonRuntimeManager$PackageProgressCallback {
+    public *;
+}
+
 -keepclassmembers class com.example.python.PythonRuntimeManager {
     public *;
 }

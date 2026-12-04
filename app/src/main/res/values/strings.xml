@@ -128,4 +128,10 @@
     <string name="admin_block_reason_title">ডিভাইস ব্লক করার কারণ</string>
     <string name="admin_block_reason_hint">যেমন: Rules violation / Spamming</string>
     <string name="admin_block_confirm">ব্লক করুন</string>
+    <string name="pkg_installing_title">Packages Installing…</string>
+    <string name="pkg_installing_retry">Retry Install</string>
+    <string name="pkg_ready_badge">Packages Ready</string>
+    <string name="vip_sync_button">Sync Status</string>
+    <string name="vip_unlock_celebration_title">VIP ENGINE UNLOCKED</string>
+    <string name="vip_unlock_celebration_sub">Royal Cyber-Angel Power Activated</string>
 </resources>

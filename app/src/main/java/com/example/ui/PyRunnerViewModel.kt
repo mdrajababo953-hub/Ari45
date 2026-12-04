@@ -5,17 +5,20 @@ import android.app.Application
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.os.SystemClock
 import android.provider.Settings
 import androidx.credentials.CredentialManager
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import com.example.BuildConfig
 import com.example.R
 import com.example.firebase.AdminLockoutRecord
 import com.example.firebase.AdminLockoutStatus
 import com.example.firebase.AdminOnlineLoginOutcome
+import com.example.firebase.AppUserRecord
 import com.example.firebase.BlockedDeviceRecord
-import com.example.firebase.DevicePresenceRecord
 import com.example.firebase.GlobalAppConfigRecord
+import com.example.firebase.LocalVipVaultStore
 import com.example.firebase.VipAccessState
 import com.example.firebase.VipActivationFailure
 import com.example.firebase.VipAndPresenceRepository
@@ -27,14 +30,10 @@ import com.example.firebase.onGoogleAdminBrowserLoginClicked
 import com.example.firebase.onGoogleAdminLoginClicked
 import com.example.firebase.signOutFromFirebase
 import com.example.python.IntegrityGuard
+import com.example.python.PackageInstallStatus
 import com.example.python.PythonRuntimeManager
 import com.example.python.RunnerStatus
 import com.example.python.TerminalLine
-import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.Job
-import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -56,15 +55,23 @@ data class PyRunnerUiState(
   val elapsedSeconds: Long = 0L,
   val commandInput: String = "",
   val updateTelegramUrl: String? = null,
+  val packageInstallStatus: PackageInstallStatus = PackageInstallStatus.IDLE,
+  val packageProgressText: String = "",
+  val packageProgressFraction: Float = 0f,
+  val packageErrorDetail: String = "",
   val vipState: VipAccessState = VipAccessState(),
   val vipErrorMessage: String? = null,
+  val isVipSyncing: Boolean = false,
+  val vipUnlockCelebrationKey: String? = null,
+  val vipUnlockCelebrationDuration: String = "",
   val vipFreePost: VipFreePostRecord = VipFreePostRecord(),
-  val liveUserCount: Int = 1,
   val adminKeys: List<VipKeyRecord> = emptyList(),
-  val adminOnlineDevices: List<DevicePresenceRecord> = emptyList(),
   val adminBlockedDevices: List<BlockedDeviceRecord> = emptyList(),
   val adminLockouts: List<AdminLockoutRecord> = emptyList(),
+  val adminUsers: List<AppUserRecord> = emptyList(),
+  val usersLastSyncedMs: Long = 0L,
   val adminLockoutStatus: AdminLockoutStatus = AdminLockoutStatus(),
+  val isAdminSyncing: Boolean = false,
   val adminNotice: String? = null,
   val globalConfig: GlobalAppConfigRecord = GlobalAppConfigRecord(),
   val isAdminAuthInProgress: Boolean = false,
@@ -101,16 +108,21 @@ class PyRunnerViewModel(
     ),
   )
   private val vipErrorFlow = MutableStateFlow<String?>(null)
-  private val vipFreePostFlow = MutableStateFlow(VipFreePostRecord())
-  private val liveUserCountFlow = MutableStateFlow(1)
+  private val isVipSyncingFlow = MutableStateFlow(false)
+  private val vipUnlockCelebrationKeyFlow = MutableStateFlow<String?>(null)
+  private val vipUnlockCelebrationDurationFlow = MutableStateFlow("")
+  private val vipFreePostFlow = MutableStateFlow(repo.loadCachedVipFreePost())
   private val adminKeysFlow = MutableStateFlow<List<VipKeyRecord>>(emptyList())
-  private val adminOnlineDevicesFlow = MutableStateFlow<List<DevicePresenceRecord>>(emptyList())
   private val adminBlockedDevicesFlow = MutableStateFlow<List<BlockedDeviceRecord>>(emptyList())
   private val adminLockoutsFlow = MutableStateFlow<List<AdminLockoutRecord>>(emptyList())
+  private val adminUsersFlow = MutableStateFlow(repo.loadCachedAdminUsers())
+  private val usersLastSyncedMsFlow = MutableStateFlow(repo.getAdminUsersCachedAtMs())
   private val adminLockoutStatusFlow = MutableStateFlow(repo.getLocalAdminLockoutStatus())
+  private val isAdminSyncingFlow = MutableStateFlow(false)
   private val adminNoticeFlow = MutableStateFlow<String?>(null)
-  private val globalConfigFlow = MutableStateFlow(GlobalAppConfigRecord())
+  private val globalConfigFlow = MutableStateFlow(repo.loadCachedGlobalConfig())
   private val dismissedServerUpdateUrlFlow = MutableStateFlow<String?>(null)
+  @Volatile private var lastForegroundSyncMs: Long = 0L
 
   private val isAdminAuthInProgressFlow = MutableStateFlow(false)
   private val showAdminLoginDialogFlow = MutableStateFlow(false)
@@ -123,19 +135,6 @@ class PyRunnerViewModel(
   private val isAdminPasswordChangingFlow = MutableStateFlow(false)
   private val adminPasswordChangeErrorFlow = MutableStateFlow<String?>(null)
   private val adminPasswordChangeSuccessFlow = MutableStateFlow<String?>(null)
-
-  private var boundKeyObserveJob: Job? = null
-  private var blockedObserveJob: Job? = null
-  private var liveCountJob: Job? = null
-  private var globalConfigJob: Job? = null
-  private var vipFreePostJob: Job? = null
-  private var onlineSessionWatchJob: Job? = null
-  private var adminKeysJob: Job? = null
-  private var adminPresenceJob: Job? = null
-  private var adminBlockedJob: Job? = null
-  private var adminLockoutsJob: Job? = null
-  @Volatile private var hasIncrementedPresence: Boolean = false
-  @Volatile private var isDisposing: Boolean = false
 
   private val baseRunnerFlow = combine(
     PythonRuntimeManager.runnerStatus,
@@ -153,6 +152,36 @@ class PyRunnerViewModel(
     )
   }
 
+  private val packageBootstrapFlow = combine(
+    PythonRuntimeManager.packageInstallStatus,
+    PythonRuntimeManager.packageProgressText,
+    PythonRuntimeManager.packageProgressFraction,
+    PythonRuntimeManager.packageErrorDetail,
+  ) { status, text, fraction, errDetail ->
+    PackageBootstrapSnapshot(
+      status = status,
+      progressText = text,
+      progressFraction = fraction,
+      errorDetail = errDetail,
+    )
+  }
+
+  private val vipPortalUiFlow = combine(
+    vipStateFlow,
+    vipErrorFlow,
+    isVipSyncingFlow,
+    vipUnlockCelebrationKeyFlow,
+    vipUnlockCelebrationDurationFlow,
+  ) { vipState, vipError, isSyncing, celKey, celDuration ->
+    VipPortalUiSnapshot(
+      vipState = vipState,
+      vipErrorMessage = vipError,
+      isVipSyncing = isSyncing,
+      celebrationKey = celKey,
+      celebrationDuration = celDuration,
+    )
+  }
+
   private val adminConfigSnapshotFlow = combine(
     globalConfigFlow,
     vipFreePostFlow,
@@ -161,6 +190,7 @@ class PyRunnerViewModel(
     isAdminPasswordChangingFlow,
     adminPasswordChangeErrorFlow,
     adminPasswordChangeSuccessFlow,
+    isAdminSyncingFlow,
   ) { values ->
     @Suppress("UNCHECKED_CAST")
     AdminConfigSnapshot(
@@ -171,7 +201,15 @@ class PyRunnerViewModel(
       isAdminPasswordChanging = values[4] as Boolean,
       adminPasswordChangeError = values[5] as String?,
       adminPasswordChangeSuccess = values[6] as String?,
+      isAdminSyncing = values[7] as Boolean,
     )
+  }
+
+  private val adminUsersDirSnapshotFlow = combine(
+    adminUsersFlow,
+    usersLastSyncedMsFlow,
+  ) { users, cachedAt ->
+    users to cachedAt
   }
 
   private val authUiFlow = combine<Any?, AdminAuthUiSnapshot>(
@@ -199,31 +237,30 @@ class PyRunnerViewModel(
   }
 
   private val firebaseMetaFlow = combine(
-    vipStateFlow,
-    vipErrorFlow,
-    liveUserCountFlow,
+    vipPortalUiFlow,
     adminKeysFlow,
-    adminOnlineDevicesFlow,
     adminNoticeFlow,
     adminConfigSnapshotFlow,
     authUiFlow,
+    adminUsersDirSnapshotFlow,
   ) { values ->
     @Suppress("UNCHECKED_CAST")
+    val usersPair = values[5] as Pair<List<AppUserRecord>, Long>
     FirebaseMetaSnapshot(
-      vipState = values[0] as VipAccessState,
-      vipErrorMessage = values[1] as String?,
-      liveUserCount = values[2] as Int,
-      adminKeys = values[3] as List<VipKeyRecord>,
-      adminOnlineDevices = values[4] as List<DevicePresenceRecord>,
-      adminNotice = values[5] as String?,
-      configSnapshot = values[6] as AdminConfigSnapshot,
-      authUi = values[7] as AdminAuthUiSnapshot,
+      vipPortal = values[0] as VipPortalUiSnapshot,
+      adminKeys = values[1] as List<VipKeyRecord>,
+      adminNotice = values[2] as String?,
+      configSnapshot = values[3] as AdminConfigSnapshot,
+      authUi = values[4] as AdminAuthUiSnapshot,
+      adminUsers = usersPair.first,
+      usersLastSyncedMs = usersPair.second,
     )
   }
 
   val uiState: StateFlow<PyRunnerUiState> =
     combine(
       baseRunnerFlow,
+      packageBootstrapFlow,
       PythonRuntimeManager.floatingModeEnabled,
       overlayPermissionFlow,
       elapsedSecondsFlow,
@@ -233,18 +270,19 @@ class PyRunnerViewModel(
       dismissedServerUpdateUrlFlow,
     ) { values ->
       val base = values[0] as BaseRunnerSnapshot
-      val floatEnabled = values[1] as Boolean
-      val hasPerm = values[2] as Boolean
-      val elapsed = values[3] as Long
-      val input = values[4] as String
-      val localUpdateUrl = values[5] as String?
-      val meta = values[6] as FirebaseMetaSnapshot
-      val dismissedServerUrl = values[7] as String?
+      val pkg = values[1] as PackageBootstrapSnapshot
+      val floatEnabled = values[2] as Boolean
+      val hasPerm = values[3] as Boolean
+      val elapsed = values[4] as Long
+      val input = values[5] as String
+      val localUpdateUrl = values[6] as String?
+      val meta = values[7] as FirebaseMetaSnapshot
+      val dismissedServerUrl = values[8] as String?
       val cfg = meta.configSnapshot.globalConfig
       val serverUpdateUrl = cfg.forceUpdateUrl
         .takeIf {
           it.isNotBlank() &&
-            !meta.vipState.isAdmin &&
+            !meta.vipPortal.vipState.isAdmin &&
             (!cfg.allowDismissUpdate || it != dismissedServerUrl)
         }
       val effectiveUpdateUrl = localUpdateUrl?.takeIf { it.isNotBlank() } ?: serverUpdateUrl
@@ -259,15 +297,23 @@ class PyRunnerViewModel(
         elapsedSeconds = elapsed,
         commandInput = input,
         updateTelegramUrl = effectiveUpdateUrl,
-        vipState = meta.vipState,
-        vipErrorMessage = meta.vipErrorMessage,
+        packageInstallStatus = pkg.status,
+        packageProgressText = pkg.progressText,
+        packageProgressFraction = pkg.progressFraction,
+        packageErrorDetail = pkg.errorDetail,
+        vipState = meta.vipPortal.vipState,
+        vipErrorMessage = meta.vipPortal.vipErrorMessage,
+        isVipSyncing = meta.vipPortal.isVipSyncing,
+        vipUnlockCelebrationKey = meta.vipPortal.celebrationKey,
+        vipUnlockCelebrationDuration = meta.vipPortal.celebrationDuration,
         vipFreePost = meta.configSnapshot.vipFreePost,
-        liveUserCount = meta.liveUserCount,
         adminKeys = meta.adminKeys,
-        adminOnlineDevices = meta.adminOnlineDevices,
         adminBlockedDevices = meta.configSnapshot.adminBlockedDevices,
         adminLockouts = meta.configSnapshot.adminLockouts,
+        adminUsers = meta.adminUsers,
+        usersLastSyncedMs = meta.usersLastSyncedMs,
         adminLockoutStatus = meta.authUi.adminLockoutStatus,
+        isAdminSyncing = meta.configSnapshot.isAdminSyncing,
         adminNotice = meta.adminNotice,
         globalConfig = meta.configSnapshot.globalConfig,
         isAdminAuthInProgress = meta.authUi.isAdminAuthInProgress,
@@ -287,20 +333,134 @@ class PyRunnerViewModel(
       started = SharingStarted.WhileSubscribed(5_000),
       initialValue = PyRunnerUiState(
         hasOverlayPermission = Settings.canDrawOverlays(app),
-        vipState = VipAccessState(deviceShieldId = deviceShieldId, deviceName = deviceName),
+        vipState = repo.loadCurrentLocalVipAccess(deviceShieldId, deviceName),
+        vipFreePost = repo.loadCachedVipFreePost(),
+        globalConfig = repo.loadCachedGlobalConfig(),
         adminLockoutStatus = repo.getLocalAdminLockoutStatus(),
       ),
     )
 
   init {
     IntegrityGuard.verifyOrExit(app)
+    PythonRuntimeManager.setTerminalMaxLines(globalConfigFlow.value.maxTerminalLines)
+    val initialLocalVip = repo.loadCurrentLocalVipAccess(deviceShieldId, deviceName)
+    applyVerifiedVipState(initialLocalVip)
+    PythonRuntimeManager.bootstrapRuntimePackagesIfNeeded(app)
     startElapsedAndVipCountdownTicker()
-    observeGlobalLiveCount()
-    observeGlobalAppConfig()
-    observeVipFreePost()
-    observeMyDeviceBlockedStatus()
-    syncAdminLockoutFromServer()
-    refreshVipStatusAndSync(startPresenceAfter = true)
+    refreshInitialStartupState()
+  }
+
+  fun retryPackageBootstrap() {
+    PythonRuntimeManager.bootstrapRuntimePackagesIfNeeded(app, forceRetry = true)
+  }
+
+  fun dismissVipUnlockCelebration() {
+    vipUnlockCelebrationKeyFlow.value = null
+    vipUnlockCelebrationDurationFlow.value = ""
+  }
+
+  private fun refreshInitialStartupState() {
+    viewModelScope.launch {
+      val isGoogleAdmin = repo.checkIsGoogleAdmin()
+      val isOnlineAdmin = if (!isGoogleAdmin && repo.currentOnlineSession() != null) {
+        repo.verifyOnlineAdminSessionValid()
+      } else {
+        false
+      }
+      val isAdmin = isGoogleAdmin || isOnlineAdmin
+
+      val localVip = repo.loadCurrentLocalVipAccess(
+        deviceId = deviceShieldId,
+        deviceName = deviceName,
+        isAdminKnown = isAdmin,
+        isGoogleAdminKnown = isGoogleAdmin,
+      )
+      applyVerifiedVipState(localVip)
+
+      // Fetch config & post & blocked status honoring 90s / 5m TTL caches
+      val cfg = repo.fetchGlobalConfigOnce(force = false)
+      globalConfigFlow.value = cfg
+      PythonRuntimeManager.setTerminalMaxLines(cfg.maxTerminalLines)
+
+      val post = repo.fetchVipFreePostOnce(force = false)
+      vipFreePostFlow.value = post
+
+      val (rawBlocked, blockReason) = repo.checkBlockedStatusOnce(deviceShieldId, force = false)
+      val blockedNow = rawBlocked && !isAdmin
+      if (blockedNow) {
+        repo.clearLocalVipGrant()
+        PythonRuntimeManager.setVipAccessGrant(false, 0L, 0L)
+        vipStateFlow.update {
+          it.copy(
+            vipActive = false,
+            activeKey = "",
+            expiresAtServerMs = 0L,
+            remainingSeconds = 0L,
+            totalDurationSeconds = 0L,
+            isBlocked = true,
+            blockReason = blockReason,
+          )
+        }
+        if (PythonRuntimeManager.isSessionActive()) {
+          PythonRuntimeManager.stopPythonSession(app, keepOverlayIfShowing = false)
+        }
+      } else if (vipStateFlow.value.isBlocked && !blockedNow) {
+        vipStateFlow.update { it.copy(isBlocked = false, blockReason = "") }
+      }
+
+      lastForegroundSyncMs = System.currentTimeMillis()
+      repo.registerUserCheckInIfNeeded(
+        deviceId = deviceShieldId,
+        deviceName = deviceName,
+        appVersion = BuildConfig.VERSION_NAME,
+        vipActive = vipStateFlow.value.vipActive,
+      )
+    }
+  }
+
+  fun onAppForegrounded() {
+    val nowMs = System.currentTimeMillis()
+    if (nowMs - lastForegroundSyncMs < LocalVipVaultStore.CONFIG_TTL_MS) return
+    lastForegroundSyncMs = nowMs
+    viewModelScope.launch {
+      val cfg = repo.fetchGlobalConfigOnce(force = false)
+      globalConfigFlow.value = cfg
+      PythonRuntimeManager.setTerminalMaxLines(cfg.maxTerminalLines)
+
+      val post = repo.fetchVipFreePostOnce(force = false)
+      vipFreePostFlow.value = post
+
+      val isAdmin = vipStateFlow.value.isAdmin
+      val (rawBlocked, blockReason) = repo.checkBlockedStatusOnce(deviceShieldId, force = false)
+      val blockedNow = rawBlocked && !isAdmin
+      if (blockedNow) {
+        repo.clearLocalVipGrant()
+        PythonRuntimeManager.setVipAccessGrant(false, 0L, 0L)
+        vipStateFlow.update {
+          it.copy(
+            vipActive = false,
+            activeKey = "",
+            expiresAtServerMs = 0L,
+            remainingSeconds = 0L,
+            totalDurationSeconds = 0L,
+            isBlocked = true,
+            blockReason = blockReason,
+          )
+        }
+        if (PythonRuntimeManager.isSessionActive()) {
+          PythonRuntimeManager.stopPythonSession(app, keepOverlayIfShowing = false)
+        }
+      } else if (vipStateFlow.value.isBlocked && !blockedNow) {
+        vipStateFlow.update { it.copy(isBlocked = false, blockReason = "") }
+      }
+
+      repo.registerUserCheckInIfNeeded(
+        deviceId = deviceShieldId,
+        deviceName = deviceName,
+        appVersion = BuildConfig.VERSION_NAME,
+        vipActive = vipStateFlow.value.vipActive,
+      )
+    }
   }
 
   private fun syncAdminLockoutFromServer() {
@@ -311,7 +471,6 @@ class PyRunnerViewModel(
 
   private fun startElapsedAndVipCountdownTicker() {
     viewModelScope.launch {
-      var ticks = 0
       while (isActive) {
         val startedAt = PythonRuntimeManager.sessionStartMillis.value
         elapsedSecondsFlow.value =
@@ -320,131 +479,70 @@ class PyRunnerViewModel(
 
         val curVip = vipStateFlow.value
         if (curVip.vipActive && curVip.expiresAtServerMs > 0L) {
-          val estimatedServerNow = System.currentTimeMillis() + curVip.serverClockOffsetMs
-          val rem = ((curVip.expiresAtServerMs - estimatedServerNow) / 1000L).coerceAtLeast(0L)
+          val wallEstimate = System.currentTimeMillis() + curVip.serverClockOffsetMs
+          val monotonicEstimate = if (
+            curVip.anchorServerMs > 0L &&
+            curVip.anchorElapsedMs > 0L &&
+            SystemClock.elapsedRealtime() >= curVip.anchorElapsedMs
+          ) {
+            curVip.anchorServerMs + (SystemClock.elapsedRealtime() - curVip.anchorElapsedMs)
+          } else {
+            0L
+          }
+          val effectiveNow = maxOf(wallEstimate, monotonicEstimate)
+          val rem = ((curVip.expiresAtServerMs - effectiveNow) / 1000L).coerceAtLeast(0L)
           if (rem <= 0L) {
             revokeLocalVipState()
           } else if (rem != curVip.remainingSeconds) {
             vipStateFlow.update { it.copy(remainingSeconds = rem) }
           }
         }
-
-        ticks++
-        if (ticks % 30 == 0 && !isDisposing && curVip.vipActive) {
-          refreshVipStatusSilent()
-        }
         delay(1_000L)
       }
     }
   }
 
-  private fun observeGlobalLiveCount() {
-    liveCountJob?.cancel()
-    liveCountJob = viewModelScope.launch {
-      try {
-        repo.observeLiveOnlineCount().collect { count ->
-          liveUserCountFlow.value = count.coerceAtLeast(1)
-        }
-      } catch (e: CancellationException) {
-        throw e
-      } catch (_: Exception) {
-      }
+  fun onVipDialogOpened() {
+    viewModelScope.launch {
+      val post = repo.fetchVipFreePostOnce(force = false)
+      vipFreePostFlow.value = post
+      val cfg = repo.fetchGlobalConfigOnce(force = false)
+      globalConfigFlow.value = cfg
+      PythonRuntimeManager.setTerminalMaxLines(cfg.maxTerminalLines)
     }
   }
 
-  private fun observeGlobalAppConfig() {
-    globalConfigJob?.cancel()
-    globalConfigJob = viewModelScope.launch {
+  fun refreshVipPortalStatus() {
+    if (isVipSyncingFlow.value) return
+    isVipSyncingFlow.value = true
+    vipErrorFlow.value = null
+    viewModelScope.launch {
       try {
-        repo.observeGlobalConfig().collect { config ->
-          globalConfigFlow.value = config
-          PythonRuntimeManager.setTerminalMaxLines(config.maxTerminalLines)
-        }
-      } catch (e: CancellationException) {
-        throw e
-      } catch (_: Exception) {
-      }
-    }
-  }
+        val cfg = repo.fetchGlobalConfigOnce(force = true)
+        globalConfigFlow.value = cfg
+        PythonRuntimeManager.setTerminalMaxLines(cfg.maxTerminalLines)
 
-  private fun observeVipFreePost() {
-    vipFreePostJob?.cancel()
-    vipFreePostJob = viewModelScope.launch {
-      try {
-        repo.observeVipFreePost().collect { post ->
-          vipFreePostFlow.value = post
-        }
-      } catch (e: CancellationException) {
-        throw e
-      } catch (_: Exception) {
-      }
-    }
-  }
+        val post = repo.fetchVipFreePostOnce(force = true)
+        vipFreePostFlow.value = post
 
-  private fun observeMyDeviceBlockedStatus() {
-    blockedObserveJob?.cancel()
-    blockedObserveJob = viewModelScope.launch {
-      try {
-        repo.observeMyBlockedStatus(deviceShieldId).collect { record ->
-          val curAdmin = vipStateFlow.value.isAdmin
-          val blockedNow = record?.blocked == true && !curAdmin
+        if (vipStateFlow.value.vipActive) {
+          repo.verifyVipAccessOnlineOnce(deviceShieldId, deviceName).onSuccess { verified ->
+            applyVerifiedVipState(verified)
+          }.onFailure { err ->
+            vipErrorFlow.value = err.localizedMessage ?: "Failed to sync VIP status."
+          }
+        } else {
+          val (rawBlocked, blockReason) = repo.checkBlockedStatusOnce(deviceShieldId, force = true)
+          val blockedNow = rawBlocked && !vipStateFlow.value.isAdmin
           vipStateFlow.update {
             it.copy(
               isBlocked = blockedNow,
-              blockReason = if (blockedNow) record.reason else "",
+              blockReason = if (blockedNow) blockReason else "",
             )
           }
-          if (blockedNow && PythonRuntimeManager.isSessionActive()) {
-            PythonRuntimeManager.stopPythonSession(app, keepOverlayIfShowing = false)
-          }
         }
-      } catch (e: CancellationException) {
-        throw e
-      } catch (_: Exception) {
-      }
-    }
-  }
-
-  private fun refreshVipStatusAndSync(startPresenceAfter: Boolean) {
-    viewModelScope.launch {
-      val isGoogleAdmin = repo.checkIsGoogleAdmin()
-      val isOnlineAdmin = repo.verifyOnlineAdminSessionValid()
-      if (isGoogleAdmin || isOnlineAdmin) {
-        vipStateFlow.update {
-          it.copy(
-            isAdmin = true,
-            isGoogleAdmin = isGoogleAdmin,
-            adminEmail = repo.currentAdminEmail(),
-            isBlocked = false,
-            blockReason = "",
-          )
-        }
-        startAdminCollectors()
-        if (isOnlineAdmin) {
-          repo.currentOnlineSession()?.sessionId?.let { watchOnlineAdminSession(it) }
-        }
-      }
-      val result = repo.verifyCurrentVipAccess(deviceShieldId, deviceName)
-      result.onSuccess { verified ->
-        applyVerifiedVipState(verified)
-        if (verified.isAdmin) {
-          startAdminCollectors()
-          repo.currentOnlineSession()?.sessionId?.let { watchOnlineAdminSession(it) }
-        }
-      }
-      if (startPresenceAfter) {
-        startPresenceHeartbeatLoop()
-      }
-    }
-  }
-
-  private fun refreshVipStatusSilent() {
-    viewModelScope.launch {
-      repo.verifyCurrentVipAccess(deviceShieldId, deviceName).onSuccess { verified ->
-        applyVerifiedVipState(verified)
-        if (verified.isAdmin) {
-          startAdminCollectors()
-        }
+      } finally {
+        isVipSyncingFlow.value = false
       }
     }
   }
@@ -455,18 +553,13 @@ class PyRunnerViewModel(
       active = verified.vipActive,
       expiresAtServerMs = verified.expiresAtServerMs,
       serverClockOffsetMs = verified.serverClockOffsetMs,
+      anchorServerMs = verified.anchorServerMs,
+      anchorElapsedMs = if (verified.anchorElapsedMs > 0L) verified.anchorElapsedMs else SystemClock.elapsedRealtime(),
     )
-    if (verified.vipActive && verified.activeKey.isNotBlank()) {
-      watchBoundKey(verified.activeKey)
-    } else {
-      boundKeyObserveJob?.cancel()
-      boundKeyObserveJob = null
-    }
   }
 
   private fun revokeLocalVipState() {
-    boundKeyObserveJob?.cancel()
-    boundKeyObserveJob = null
+    repo.clearLocalVipGrant()
     PythonRuntimeManager.setVipAccessGrant(false, 0L, 0L)
     vipStateFlow.update {
       it.copy(
@@ -479,184 +572,82 @@ class PyRunnerViewModel(
     }
   }
 
-  private fun watchBoundKey(keyId: String) {
-    boundKeyObserveJob?.cancel()
-    boundKeyObserveJob = viewModelScope.launch {
-      try {
-        repo.observeBoundVipKey(keyId, deviceShieldId).collect { (record, redemption) ->
-          val cur = vipStateFlow.value
-          val hasDeviceBinding =
-            (redemption != null && redemption.deviceId == deviceShieldId) ||
-              (record != null && record.used && record.usedByDeviceId == deviceShieldId)
-          if (record == null || !record.active || record.deleted || !hasDeviceBinding) {
-            revokeLocalVipState()
-          } else {
-            val redeemedMs = redemption?.redeemedAt?.toDate()?.time
-              ?: record.redeemedAt?.toDate()?.time
-              ?: 0L
-            val durationHours = if (record.durationHours > 0L) {
-              record.durationHours.coerceIn(1L, 8760L)
-            } else {
-              (record.durationDays.toLong().coerceIn(1L, 365L) * 24L).coerceIn(1L, 8760L)
-            }
-            val expiresMs = redeemedMs + durationHours * 3_600_000L
-            val serverNow = System.currentTimeMillis() + cur.serverClockOffsetMs
-            if (redeemedMs > 0L && serverNow >= expiresMs) {
-              revokeLocalVipState()
-            }
-          }
-        }
-      } catch (e: CancellationException) {
-        throw e
-      } catch (_: Exception) {
-      }
-    }
-  }
-
-  private fun startPresenceHeartbeatLoop() {
-    viewModelScope.launch {
-      var lastSessionState = PythonRuntimeManager.runnerStatus.value.name
-      var lastVip = vipStateFlow.value.vipActive
-
-      suspend fun sendBeat(forceIncrementIfNeeded: Boolean) {
-        if (isDisposing) return
-        val cur = vipStateFlow.value
-        val res = repo.upsertDevicePresenceHeartbeat(
-          deviceId = deviceShieldId,
-          deviceName = deviceName,
-          vipActive = cur.vipActive,
-          sessionState = PythonRuntimeManager.runnerStatus.value.name,
-          incrementGlobalCount = forceIncrementIfNeeded && !hasIncrementedPresence,
-        )
-        res.onSuccess { didInc ->
-          if (didInc) {
-            hasIncrementedPresence = true
-          }
-        }
-      }
-
-      sendBeat(forceIncrementIfNeeded = true)
-
-      var secondsSinceBeat = 0
-      while (isActive && !isDisposing) {
-        delay(5_000L)
-        secondsSinceBeat += 5
-        val curState = PythonRuntimeManager.runnerStatus.value.name
-        val cur = vipStateFlow.value
-        if (secondsSinceBeat >= 45 || curState != lastSessionState || cur.vipActive != lastVip) {
-          lastSessionState = curState
-          lastVip = cur.vipActive
-          secondsSinceBeat = 0
-          sendBeat(forceIncrementIfNeeded = !hasIncrementedPresence)
-        }
-      }
-    }
-  }
-
-  private fun watchOnlineAdminSession(sessionId: String) {
-    onlineSessionWatchJob?.cancel()
-    onlineSessionWatchJob = viewModelScope.launch {
-      try {
-        repo.observeOnlineAdminSessionValidity(sessionId).collect { valid ->
-          if (!valid && !repo.checkIsGoogleAdmin()) {
-            revokeOnlineAdminStateDueToSessionExpiry()
-          }
-        }
-      } catch (e: CancellationException) {
-        throw e
-      } catch (_: Exception) {
-      }
-    }
-  }
-
   private fun revokeOnlineAdminStateDueToSessionExpiry() {
-    onlineSessionWatchJob?.cancel()
-    onlineSessionWatchJob = null
-    stopAdminCollectors()
+    clearAdminLists()
     showAdminDialogFlow.value = false
     vipStateFlow.update { it.copy(isAdmin = false, adminEmail = "") }
     adminOnlineLoginErrorFlow.value =
       "Firebase Admin password changed or session expired. Please sign in again."
   }
 
-  private fun stopAdminCollectors() {
-    adminKeysJob?.cancel()
-    adminKeysJob = null
-    adminPresenceJob?.cancel()
-    adminPresenceJob = null
-    adminBlockedJob?.cancel()
-    adminBlockedJob = null
-    adminLockoutsJob?.cancel()
-    adminLockoutsJob = null
+  private fun clearAdminLists() {
     adminKeysFlow.value = emptyList()
-    adminOnlineDevicesFlow.value = emptyList()
     adminBlockedDevicesFlow.value = emptyList()
     adminLockoutsFlow.value = emptyList()
   }
 
-  private fun startAdminCollectors() {
-    if (adminKeysJob == null) {
-      adminKeysJob = viewModelScope.launch {
-        try {
-          repo.observeAdminVipKeys().collect { keys ->
-            adminKeysFlow.value = keys
+  fun refreshAdminDashboardData(showNotice: Boolean = false) {
+    if (!vipStateFlow.value.isAdmin) return
+    if (isAdminSyncingFlow.value && !showNotice) return
+    isAdminSyncingFlow.value = true
+    viewModelScope.launch {
+      try {
+        if (!repo.checkIsGoogleAdmin()) {
+          val valid = repo.verifyOnlineAdminSessionValid()
+          if (!valid) {
+            revokeOnlineAdminStateDueToSessionExpiry()
+            return@launch
           }
-        } catch (e: CancellationException) {
-          throw e
-        } catch (_: Exception) {
         }
+        val cfg = repo.fetchGlobalConfigOnce(force = true)
+        globalConfigFlow.value = cfg
+        PythonRuntimeManager.setTerminalMaxLines(cfg.maxTerminalLines)
+
+        val post = repo.fetchVipFreePostOnce(force = true)
+        vipFreePostFlow.value = post
+
+        repo.fetchAdminDashboardData(forceUsers = false).onSuccess { snap ->
+          adminKeysFlow.value = snap.keys
+          adminBlockedDevicesFlow.value = snap.blockedDevices
+          adminLockoutsFlow.value = snap.lockouts
+          adminUsersFlow.value = snap.users
+          usersLastSyncedMsFlow.value = snap.usersCachedAtMs
+          if (showNotice) {
+            val lockedCount = snap.lockouts.count { it.locked }
+            adminNoticeFlow.value =
+              "Synced ${snap.keys.size} keys, ${snap.users.size} users (cached 2.5h), ${snap.blockedDevices.size} blocked, $lockedCount lockouts."
+          }
+        }.onFailure { err ->
+          if (showNotice) {
+            adminNoticeFlow.value = err.localizedMessage ?: "Failed to sync Admin data."
+          }
+        }
+      } finally {
+        isAdminSyncingFlow.value = false
       }
     }
-    if (adminPresenceJob == null) {
-      adminPresenceJob = viewModelScope.launch {
-        try {
-          repo.observeAdminOnlineDevices().collect { devices ->
-            val serverNow = System.currentTimeMillis() + vipStateFlow.value.serverClockOffsetMs
-            val freshDevices = devices.filter { dev ->
-              val seenMs = dev.lastSeen?.toDate()?.time ?: serverNow
-              (serverNow - seenMs) <= 150_000L
-            }
-            adminOnlineDevicesFlow.value = freshDevices
-            val expectedCount = freshDevices.size.coerceAtLeast(1)
-            if (liveUserCountFlow.value != expectedCount) {
-              repo.reconcileAdminLiveCount(expectedCount)
-            }
-          }
-        } catch (e: CancellationException) {
-          throw e
-        } catch (_: Exception) {
-        }
-      }
-    }
-    if (adminBlockedJob == null) {
-      adminBlockedJob = viewModelScope.launch {
-        try {
-          repo.observeAdminBlockedDevices().collect { blocked ->
-            adminBlockedDevicesFlow.value = blocked.filter { it.blocked }
-          }
-        } catch (e: CancellationException) {
-          throw e
-        } catch (_: Exception) {
-        }
-      }
-    }
-    if (adminLockoutsJob == null) {
-      adminLockoutsJob = viewModelScope.launch {
-        try {
-          repo.observeAdminLockouts().collect { lockouts ->
-            adminLockoutsFlow.value = lockouts
-          }
-        } catch (e: CancellationException) {
-          throw e
-        } catch (_: Exception) {
-        }
+  }
+
+  fun adminForceSyncUsers() {
+    if (!vipStateFlow.value.isAdmin || isAdminSyncingFlow.value) return
+    isAdminSyncingFlow.value = true
+    viewModelScope.launch {
+      try {
+        val (users, cachedAt) = repo.fetchAdminUsersDirectoryOnce(force = true)
+        adminUsersFlow.value = users
+        usersLastSyncedMsFlow.value = cachedAt
+        adminNoticeFlow.value = "Synced ${users.size} users in 1 query (cached for 2.5h)."
+      } catch (e: Exception) {
+        adminNoticeFlow.value = e.localizedMessage ?: "Failed to sync users directory."
+      } finally {
+        isAdminSyncingFlow.value = false
       }
     }
   }
 
   fun onHeaderLoginClicked() {
     if (vipStateFlow.value.isAdmin) {
-      showAdminDialogFlow.value = true
+      openAdminDialog()
       return
     }
     adminOnlineLoginErrorFlow.value = null
@@ -706,11 +697,10 @@ class PyRunnerViewModel(
         )
       ) {
         is AdminOnlineLoginOutcome.Success -> {
-          adminLockoutStatusFlow.value = repo.syncAndCheckAdminLockoutStatus(deviceShieldId)
+          adminLockoutStatusFlow.value = AdminLockoutStatus()
           adminOnlineLoginErrorFlow.value = null
           showAdminLoginDialogFlow.value = false
           handleAdminSignedIn(email = outcome.session.adminEmail, isGoogle = false)
-          watchOnlineAdminSession(outcome.session.sessionId)
         }
         is AdminOnlineLoginOutcome.NotAdminEmail -> {
           isAdminAuthInProgressFlow.value = false
@@ -759,7 +749,7 @@ class PyRunnerViewModel(
   ) {
     if (vipStateFlow.value.isAdmin) {
       showAdminLoginDialogFlow.value = false
-      showAdminDialogFlow.value = true
+      openAdminDialog()
       return
     }
     if (isAdminAuthInProgressFlow.value) return
@@ -824,7 +814,7 @@ class PyRunnerViewModel(
   fun onBrowserAdminLoginClicked(activityContext: Context) {
     if (vipStateFlow.value.isAdmin) {
       showAdminLoginDialogFlow.value = false
-      showAdminDialogFlow.value = true
+      openAdminDialog()
       return
     }
     val activity = activityContext as? Activity
@@ -922,7 +912,7 @@ class PyRunnerViewModel(
     if (!curLock.locked && curLock.failedAttempts > 0) {
       viewModelScope.launch {
         repo.unlockAdminLockout(deviceShieldId, deviceName)
-        adminLockoutStatusFlow.value = repo.syncAndCheckAdminLockoutStatus(deviceShieldId)
+        adminLockoutStatusFlow.value = AdminLockoutStatus()
       }
     }
     vipStateFlow.update {
@@ -934,8 +924,8 @@ class PyRunnerViewModel(
         blockReason = "",
       )
     }
-    startAdminCollectors()
     showAdminDialogFlow.value = true
+    refreshAdminDashboardData(showNotice = false)
   }
 
   fun changeAdminOnlinePassword(
@@ -969,13 +959,11 @@ class PyRunnerViewModel(
         deviceName = deviceName,
       )
       isAdminPasswordChangingFlow.value = false
-      result.onSuccess { handle ->
-        watchOnlineAdminSession(handle.sessionId)
-        stopAdminCollectors()
-        startAdminCollectors()
+      result.onSuccess {
         adminPasswordChangeSuccessFlow.value =
-          "Password updated in Firebase! All devices synced immediately."
+          "Password updated in Firebase Vault! All other sessions invalidated."
         adminNoticeFlow.value = "Admin vault password rotated successfully."
+        refreshAdminDashboardData(showNotice = false)
       }.onFailure { err ->
         adminPasswordChangeErrorFlow.value =
           err.localizedMessage ?: "Failed to update password."
@@ -1004,6 +992,7 @@ class PyRunnerViewModel(
     if (!IntegrityGuard.verifyOrExit(app)) return
     if (vipStateFlow.value.isAdmin) {
       showAdminDialogFlow.value = true
+      refreshAdminDashboardData(showNotice = false)
     } else {
       onHeaderLoginClicked()
     }
@@ -1017,9 +1006,7 @@ class PyRunnerViewModel(
 
   fun signOutAdmin(credentialManager: CredentialManager) {
     showAdminDialogFlow.value = false
-    onlineSessionWatchJob?.cancel()
-    onlineSessionWatchJob = null
-    stopAdminCollectors()
+    clearAdminLists()
     clearAdminPasswordChangeMessages()
     vipStateFlow.update { it.copy(isAdmin = false, isGoogleAdmin = false, adminEmail = "") }
     viewModelScope.launch {
@@ -1039,7 +1026,7 @@ class PyRunnerViewModel(
     adminNoticeFlow.value = null
   }
 
-  fun activateVipKey(rawKey: String) {
+  fun activateVipKey(rawKey: String, onSuccessCloseDialog: () -> Unit = {}) {
     if (!IntegrityGuard.verifyOrExit(app)) return
     val clean = rawKey.trim()
     if (clean.isEmpty()) return
@@ -1053,18 +1040,20 @@ class PyRunnerViewModel(
         pauseNewRedemptions = globalConfigFlow.value.blockNewRedemptions,
       )
       result.onSuccess { activated ->
-        vipStateFlow.value = activated.copy(isVerifying = false)
-        applyVerifiedVipState(activated)
-        if (activated.isAdmin) {
-          startAdminCollectors()
+        val finalState = activated.copy(isVerifying = false)
+        applyVerifiedVipState(finalState)
+        val hours = ((finalState.totalDurationSeconds + 3_599L) / 3_600L).coerceAtLeast(1L)
+        vipUnlockCelebrationDurationFlow.value = formatKeyDurationHours(hours)
+        vipUnlockCelebrationKeyFlow.value = finalState.activeKey
+        onSuccessCloseDialog()
+        viewModelScope.launch {
+          repo.registerUserCheckInIfNeeded(
+            deviceId = deviceShieldId,
+            deviceName = deviceName,
+            appVersion = BuildConfig.VERSION_NAME,
+            vipActive = true,
+          )
         }
-        repo.upsertDevicePresenceHeartbeat(
-          deviceId = deviceShieldId,
-          deviceName = deviceName,
-          vipActive = true,
-          sessionState = PythonRuntimeManager.runnerStatus.value.name,
-          incrementGlobalCount = !hasIncrementedPresence,
-        )
       }.onFailure { err ->
         vipStateFlow.update { it.copy(isVerifying = false) }
         vipErrorFlow.value = when (err) {
@@ -1094,6 +1083,7 @@ class PyRunnerViewModel(
       res.onSuccess { createdKey ->
         val label = formatKeyDurationHours(totalHours.toLong())
         adminNoticeFlow.value = "Created $label · $maxUsers users: $createdKey"
+        refreshAdminDashboardData(showNotice = false)
       }.onFailure { err ->
         adminNoticeFlow.value = err.localizedMessage ?: "Failed to create key"
       }
@@ -1122,6 +1112,7 @@ class PyRunnerViewModel(
         cm?.setPrimaryClip(ClipData.newPlainText("VIP Keys", joined))
         val label = formatKeyDurationHours(totalHours.toLong())
         adminNoticeFlow.value = "Created & copied ${createdKeys.size} keys ($label · $maxUsers users)"
+        refreshAdminDashboardData(showNotice = false)
       }.onFailure { err ->
         adminNoticeFlow.value = err.localizedMessage ?: "Bulk generation failed"
       }
@@ -1129,14 +1120,14 @@ class PyRunnerViewModel(
   }
 
   fun adminRefreshKeys() {
-    repo.triggerAdminCatalogRefresh()
-    adminNoticeFlow.value = "Syncing keys, devices, and lockouts from Firebase…"
+    refreshAdminDashboardData(showNotice = true)
   }
 
   fun adminToggleKey(keyId: String, active: Boolean) {
     viewModelScope.launch {
       repo.setAdminKeyActive(keyId, active).onSuccess {
         adminNoticeFlow.value = if (active) "Enabled $keyId" else "Disabled $keyId"
+        refreshAdminDashboardData(showNotice = false)
       }.onFailure { err ->
         adminNoticeFlow.value = err.localizedMessage ?: "Failed to update key"
       }
@@ -1147,6 +1138,7 @@ class PyRunnerViewModel(
     viewModelScope.launch {
       repo.deleteAdminKey(keyId).onSuccess {
         adminNoticeFlow.value = "Deleted key $keyId"
+        refreshAdminDashboardData(showNotice = false)
       }.onFailure { err ->
         adminNoticeFlow.value = err.localizedMessage ?: "Failed to delete key"
       }
@@ -1157,6 +1149,7 @@ class PyRunnerViewModel(
     viewModelScope.launch {
       repo.extendAdminVipKeyHours(keyId, extraHours).onSuccess { nextHours ->
         adminNoticeFlow.value = "Extended $keyId -> ${formatKeyDurationHours(nextHours)}"
+        refreshAdminDashboardData(showNotice = false)
       }.onFailure { err ->
         adminNoticeFlow.value = err.localizedMessage ?: "Failed to extend key"
       }
@@ -1167,8 +1160,20 @@ class PyRunnerViewModel(
     viewModelScope.launch {
       repo.increaseAdminKeySlots(keyId, extraSlots).onSuccess { nextMax ->
         adminNoticeFlow.value = "Expanded $keyId limit -> $nextMax users"
+        refreshAdminDashboardData(showNotice = false)
       }.onFailure { err ->
         adminNoticeFlow.value = err.localizedMessage ?: "Failed to increase slots"
+      }
+    }
+  }
+
+  fun adminRevokeVipKey(keyId: String) {
+    viewModelScope.launch {
+      repo.adminRevokeVipKey(keyId).onSuccess {
+        adminNoticeFlow.value = "Disabled VIP key $keyId"
+        refreshAdminDashboardData(showNotice = false)
+      }.onFailure { err ->
+        adminNoticeFlow.value = err.localizedMessage ?: "Failed to revoke key"
       }
     }
   }
@@ -1191,6 +1196,7 @@ class PyRunnerViewModel(
         content = content,
         linkUrl = linkUrl,
       ).onSuccess {
+        vipFreePostFlow.value = repo.loadCachedVipFreePost()
         adminNoticeFlow.value = if (enabled) {
           "Free VIP post published to Firebase!"
         } else {
@@ -1198,21 +1204,6 @@ class PyRunnerViewModel(
         }
       }.onFailure { err ->
         adminNoticeFlow.value = err.localizedMessage ?: "Failed to update VIP post"
-      }
-    }
-  }
-
-  fun adminRevokeDeviceVip(targetDeviceId: String, targetDeviceName: String) {
-    viewModelScope.launch {
-      repo.adminRevokeDeviceVip(targetDeviceId).onSuccess { keyId ->
-        val label = targetDeviceName.ifBlank { targetDeviceId.take(8) }
-        adminNoticeFlow.value = if (keyId.isNotBlank()) {
-          "Revoked VIP ($keyId) on $label"
-        } else {
-          "Cleared VIP state on $label"
-        }
-      }.onFailure { err ->
-        adminNoticeFlow.value = err.localizedMessage ?: "Failed to revoke VIP"
       }
     }
   }
@@ -1225,6 +1216,7 @@ class PyRunnerViewModel(
         reason = reason.trim().ifBlank { "Blocked by Admin" },
       ).onSuccess {
         adminNoticeFlow.value = "Blocked device: $targetDeviceName"
+        refreshAdminDashboardData(showNotice = false)
       }.onFailure { err ->
         adminNoticeFlow.value = err.localizedMessage ?: "Failed to block device"
       }
@@ -1235,6 +1227,7 @@ class PyRunnerViewModel(
     viewModelScope.launch {
       repo.adminUnblockDevice(targetDeviceId).onSuccess {
         adminNoticeFlow.value = "Unblocked device: $targetDeviceName"
+        refreshAdminDashboardData(showNotice = false)
       }.onFailure { err ->
         adminNoticeFlow.value = err.localizedMessage ?: "Failed to unblock device"
       }
@@ -1246,9 +1239,10 @@ class PyRunnerViewModel(
       repo.unlockAdminLockout(targetDeviceId, targetDeviceName).onSuccess {
         val label = targetDeviceName.ifBlank { targetDeviceId.take(10) }
         if (targetDeviceId == deviceShieldId) {
-          adminLockoutStatusFlow.value = repo.syncAndCheckAdminLockoutStatus(deviceShieldId)
+          adminLockoutStatusFlow.value = AdminLockoutStatus()
         }
         adminNoticeFlow.value = "Unlocked Admin Panel access for $label"
+        refreshAdminDashboardData(showNotice = false)
       }.onFailure { err ->
         adminNoticeFlow.value = err.localizedMessage ?: "Failed to unlock device lockout"
       }
@@ -1259,7 +1253,10 @@ class PyRunnerViewModel(
     adminNoticeFlow.value = null
     viewModelScope.launch {
       repo.updateGlobalAppConfig(config).onSuccess {
-        adminNoticeFlow.value = "All server & UI settings saved and broadcast live!"
+        val updated = repo.loadCachedGlobalConfig()
+        globalConfigFlow.value = updated
+        PythonRuntimeManager.setTerminalMaxLines(updated.maxTerminalLines)
+        adminNoticeFlow.value = "All server & UI settings saved!"
       }.onFailure { err ->
         adminNoticeFlow.value = err.localizedMessage ?: "Failed to update configuration"
       }
@@ -1270,18 +1267,13 @@ class PyRunnerViewModel(
     adminNoticeFlow.value = null
     viewModelScope.launch {
       repo.resetGlobalAppConfigToDefaults().onSuccess {
+        val updated = repo.loadCachedGlobalConfig()
+        globalConfigFlow.value = updated
+        PythonRuntimeManager.setTerminalMaxLines(updated.maxTerminalLines)
         adminNoticeFlow.value = "App customization reset to factory defaults!"
       }.onFailure { err ->
         adminNoticeFlow.value = err.localizedMessage ?: "Failed to reset defaults"
       }
-    }
-  }
-
-  fun adminReconcileLiveCountNow() {
-    viewModelScope.launch {
-      val count = adminOnlineDevicesFlow.value.size.coerceAtLeast(1)
-      repo.reconcileAdminLiveCount(count)
-      adminNoticeFlow.value = "Live counter synced to $count"
     }
   }
 
@@ -1394,28 +1386,27 @@ class PyRunnerViewModel(
     PythonRuntimeManager.sendCommand(app, current)
   }
 
-  override fun onCleared() {
-    isDisposing = true
-    boundKeyObserveJob?.cancel()
-    blockedObserveJob?.cancel()
-    liveCountJob?.cancel()
-    globalConfigJob?.cancel()
-    vipFreePostJob?.cancel()
-    onlineSessionWatchJob?.cancel()
-    stopAdminCollectors()
-    val dec = hasIncrementedPresence
-    CoroutineScope(Dispatchers.IO + NonCancellable).launch {
-      repo.clearPresenceOnExit(deviceId = deviceShieldId, decrementGlobalCount = dec)
-    }
-    super.onCleared()
-  }
-
   private data class BaseRunnerSnapshot(
     val runnerStatus: RunnerStatus,
     val statusDetail: String,
     val terminalLines: List<TerminalLine>,
     val isBackgroundActive: Boolean,
     val isOverlayVisible: Boolean,
+  )
+
+  private data class PackageBootstrapSnapshot(
+    val status: PackageInstallStatus,
+    val progressText: String,
+    val progressFraction: Float,
+    val errorDetail: String,
+  )
+
+  private data class VipPortalUiSnapshot(
+    val vipState: VipAccessState,
+    val vipErrorMessage: String?,
+    val isVipSyncing: Boolean,
+    val celebrationKey: String?,
+    val celebrationDuration: String,
   )
 
   private data class AdminConfigSnapshot(
@@ -1426,6 +1417,7 @@ class PyRunnerViewModel(
     val isAdminPasswordChanging: Boolean,
     val adminPasswordChangeError: String?,
     val adminPasswordChangeSuccess: String?,
+    val isAdminSyncing: Boolean,
   )
 
   private data class AdminAuthUiSnapshot(
@@ -1441,13 +1433,12 @@ class PyRunnerViewModel(
   )
 
   private data class FirebaseMetaSnapshot(
-    val vipState: VipAccessState,
-    val vipErrorMessage: String?,
-    val liveUserCount: Int,
+    val vipPortal: VipPortalUiSnapshot,
     val adminKeys: List<VipKeyRecord>,
-    val adminOnlineDevices: List<DevicePresenceRecord>,
     val adminNotice: String?,
     val configSnapshot: AdminConfigSnapshot,
     val authUi: AdminAuthUiSnapshot,
+    val adminUsers: List<AppUserRecord>,
+    val usersLastSyncedMs: Long,
   )
 }

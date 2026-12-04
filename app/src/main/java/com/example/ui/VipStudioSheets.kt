@@ -25,6 +25,7 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -80,6 +81,7 @@ internal fun VipAccessDialog(
   vipState: VipAccessState,
   vipErrorMessage: String?,
   vipFreePost: VipFreePostRecord,
+  isSyncing: Boolean = false,
   vipWingsEnabled: Boolean = true,
   vipWelcomeNote: String = "",
   supportUrl: String = "",
@@ -88,6 +90,7 @@ internal fun VipAccessDialog(
   rgbAngle: Float,
   onClearError: () -> Unit,
   onActivateKey: (String) -> Unit,
+  onSyncStatus: () -> Unit = {},
   onOpenFreePostLink: (String) -> Unit,
   onOpenSupportUrl: (String) -> Unit = {},
   onOpenChannelUrl: (String) -> Unit = {},
@@ -618,20 +621,59 @@ internal fun VipAccessDialog(
           }
         }
 
-        Spacer(modifier = Modifier.height(6.dp))
+        Spacer(modifier = Modifier.height(8.dp))
 
-        TextButton(
-          onClick = onDismiss,
-          modifier = Modifier
-            .fillMaxWidth()
-            .height(48.dp)
-            .testTag("vip_close_button"),
+        Row(
+          modifier = Modifier.fillMaxWidth(),
+          horizontalArrangement = Arrangement.spacedBy(8.dp),
+          verticalAlignment = Alignment.CenterVertically,
         ) {
-          Text(
-            text = stringResource(R.string.vip_close_button),
-            style = MaterialTheme.typography.labelMedium,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-          )
+          OutlinedButton(
+            onClick = onSyncStatus,
+            enabled = !isSyncing,
+            shape = RoundedCornerShape(999.dp),
+            border = BorderStroke(1.dp, ElectricCyan.copy(alpha = 0.65f)),
+            colors = ButtonDefaults.outlinedButtonColors(contentColor = ElectricCyan),
+            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
+            modifier = Modifier
+              .weight(1f)
+              .height(48.dp)
+              .testTag("vip_sync_button"),
+          ) {
+            if (isSyncing) {
+              CircularProgressIndicator(
+                modifier = Modifier.size(15.dp),
+                strokeWidth = 2.dp,
+                color = ElectricCyan,
+              )
+            } else {
+              Icon(
+                imageVector = Icons.Default.Refresh,
+                contentDescription = null,
+                modifier = Modifier.size(16.dp),
+              )
+            }
+            Spacer(modifier = Modifier.width(5.dp))
+            Text(
+              text = stringResource(R.string.vip_sync_button),
+              style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
+              maxLines = 1,
+            )
+          }
+
+          TextButton(
+            onClick = onDismiss,
+            modifier = Modifier
+              .weight(1f)
+              .height(48.dp)
+              .testTag("vip_close_button"),
+          ) {
+            Text(
+              text = stringResource(R.string.vip_close_button),
+              style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+              color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+          }
         }
       }
     }

@@ -1,10 +1,10 @@
 package com.example.service
 
+import android.animation.ValueAnimator
 import android.annotation.SuppressLint
 import android.content.Context
 import android.content.Intent
 import android.graphics.Color
-import android.graphics.Outline
 import android.graphics.PixelFormat
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
@@ -22,8 +22,8 @@ import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewConfiguration
-import android.view.ViewOutlineProvider
 import android.view.WindowManager
+import android.view.animation.DecelerateInterpolator
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputMethodManager
 import android.widget.EditText
@@ -59,9 +59,7 @@ class FloatingOverlayController(private val context: Context) {
   private var stateJob: Job? = null
 
   private var rootContainer: FrameLayout? = null
-  private var bubbleView: FrameLayout? = null
-  private var bubbleGlyph: TextView? = null
-  private var bubbleLed: View? = null
+  private var bubbleView: A9XFloatingBubbleView? = null
 
   private var terminalPanel: LinearLayout? = null
   private var panelHeaderBar: LinearLayout? = null
@@ -77,21 +75,18 @@ class FloatingOverlayController(private val context: Context) {
   private var currentUpdateUrl: String? = null
 
   private var layoutParams: WindowManager.LayoutParams? = null
+  private var slideAnimator: ValueAnimator? = null
   private var isExpanded = false
   private var isShowing = false
-  private var bubbleX = dp(18)
+  private var isTuckedOnEdge = false
+  private var bubbleX = dp(8)
   private var bubbleY = dp(160)
   private var panelX = dp(16)
   private var panelY = dp(110)
 
   private val dimBubbleRunnable = Runnable {
     if (!isExpanded && isShowing) {
-      bubbleView?.animate()
-        ?.alpha(0.24f)
-        ?.scaleX(0.86f)
-        ?.scaleY(0.86f)
-        ?.setDuration(350L)
-        ?.start()
+      dockAndDimBubbleOnEdge()
     }
   }
 
@@ -134,7 +129,8 @@ class FloatingOverlayController(private val context: Context) {
         WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
           WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
           WindowManager.LayoutParams.FLAG_WATCH_OUTSIDE_TOUCH or
-          WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+          WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+          WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
         PixelFormat.TRANSLUCENT,
       ).apply {
         gravity = Gravity.TOP or Gravity.START
@@ -147,8 +143,10 @@ class FloatingOverlayController(private val context: Context) {
         windowManager.addView(rootContainer, params)
         isShowing = true
         isExpanded = false
+        isTuckedOnEdge = false
         PythonRuntimeManager.setOverlayVisible(true)
         startObservingState()
+        bubbleView?.resumeAnim()
         wakeBubble()
         scheduleAutoDim()
       } catch (_: Throwable) {
@@ -161,6 +159,8 @@ class FloatingOverlayController(private val context: Context) {
     mainHandler.post {
       if (!isShowing) return@post
       mainHandler.removeCallbacks(dimBubbleRunnable)
+      slideAnimator?.cancel()
+      slideAnimator = null
       hideKeyboardAndClearFocus()
       try {
         rootContainer?.let { windowManager.removeViewImmediate(it) }
@@ -169,19 +169,20 @@ class FloatingOverlayController(private val context: Context) {
       cleanupViews()
       isShowing = false
       isExpanded = false
+      isTuckedOnEdge = false
       PythonRuntimeManager.setOverlayVisible(false)
     }
   }
 
   private fun cleanupViews() {
+    slideAnimator?.cancel()
+    slideAnimator = null
     stateJob?.cancel()
     stateJob = null
     scope?.cancel()
     scope = null
     rootContainer = null
     bubbleView = null
-    bubbleGlyph = null
-    bubbleLed = null
     terminalPanel = null
     panelHeaderBar = null
     panelLed = null
@@ -211,6 +212,8 @@ class FloatingOverlayController(private val context: Context) {
     }
 
     val container = FrameLayout(context).apply {
+      clipChildren = false
+      clipToPadding = false
       setOnTouchListener { _, event ->
         if (event.action == MotionEvent.ACTION_OUTSIDE && isExpanded) {
           setOverlayFocusable(false)
@@ -219,48 +222,11 @@ class FloatingOverlayController(private val context: Context) {
       }
     }
 
-    // 1. Hand-Draggable Circular Floating Bubble (auto-dims after 5 seconds)
-    val bubbleSize = dp(54)
-    val bubble = FrameLayout(context).apply {
-      layoutParams = FrameLayout.LayoutParams(bubbleSize, bubbleSize)
-      background = GradientDrawable().apply {
-        shape = GradientDrawable.OVAL
-        setColor(Color.parseColor("#EE0E1422"))
-        setStroke(dp(2), Color.parseColor("#22D3EE"))
-      }
-      clipToOutline = true
-      outlineProvider = object : ViewOutlineProvider() {
-        override fun getOutline(view: View, outline: Outline) {
-          outline.setOval(0, 0, view.width, view.height)
-        }
-      }
+    // 1. Hand-Draggable A9X RGB Circular Floating Bubble (auto-dims & half-tucks into edge after 5s)
+    val bubble = A9XFloatingBubbleView(context).apply {
+      layoutParams = FrameLayout.LayoutParams(bubbleWidthPx, bubbleHeightPx)
+      setVipMode(PythonRuntimeManager.isVipLaunchPermitted())
     }
-
-    val glyph = TextView(context).apply {
-      text = ">_"
-      typeface = monoFont
-      setTextSize(TypedValue.COMPLEX_UNIT_SP, 15.5f)
-      setTextColor(Color.parseColor("#22D3EE"))
-      gravity = Gravity.CENTER
-      layoutParams = FrameLayout.LayoutParams(
-        FrameLayout.LayoutParams.MATCH_PARENT,
-        FrameLayout.LayoutParams.MATCH_PARENT,
-      )
-    }
-    bubble.addView(glyph)
-
-    val led = View(context).apply {
-      val s = dp(9)
-      layoutParams = FrameLayout.LayoutParams(s, s, Gravity.TOP or Gravity.END).apply {
-        topMargin = dp(7)
-        marginEnd = dp(7)
-      }
-      background = GradientDrawable().apply {
-        shape = GradientDrawable.OVAL
-        setColor(Color.parseColor("#34D399"))
-      }
-    }
-    bubble.addView(led)
 
     attachDragAndClick(
       target = bubble,
@@ -385,7 +351,7 @@ class FloatingOverlayController(private val context: Context) {
     )
     panel.addView(header)
 
-    // Premium Cyber-Glass Update Notice Card (visible when ARIYAN.txt provides a link)
+    // Premium Cyber-Glass Update Notice Card (visible when ARIYAN_V4.txt provides a link)
     val banner = LinearLayout(context).apply {
       orientation = LinearLayout.VERTICAL
       visibility = View.GONE
@@ -602,8 +568,6 @@ class FloatingOverlayController(private val context: Context) {
 
     rootContainer = container
     bubbleView = bubble
-    bubbleGlyph = glyph
-    bubbleLed = led
     terminalPanel = panel
     panelHeaderBar = header
     panelLed = pLed
@@ -677,10 +641,15 @@ class FloatingOverlayController(private val context: Context) {
 
   private fun expandToTerminal() {
     mainHandler.removeCallbacks(dimBubbleRunnable)
+    slideAnimator?.cancel()
+    slideAnimator = null
     isExpanded = true
+    isTuckedOnEdge = false
+    bubbleView?.pauseAnim()
     bubbleView?.visibility = View.GONE
     terminalPanel?.visibility = View.VISIBLE
     layoutParams?.let { params ->
+      params.flags = params.flags and WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS.inv()
       params.x = panelX
       params.y = panelY
       try {
@@ -693,10 +662,19 @@ class FloatingOverlayController(private val context: Context) {
 
   private fun collapseToBubble() {
     hideKeyboardAndClearFocus()
+    mainHandler.removeCallbacks(dimBubbleRunnable)
+    slideAnimator?.cancel()
+    slideAnimator = null
     isExpanded = false
+    isTuckedOnEdge = false
     terminalPanel?.visibility = View.GONE
     bubbleView?.visibility = View.VISIBLE
+    bubbleView?.resumeAnim()
+    val (screenW, _) = currentScreenSize()
+    val bubbleW = bubbleView?.bubbleWidthPx ?: dp(60)
+    bubbleX = bubbleX.coerceIn(dp(6), (screenW - bubbleW - dp(6)).coerceAtLeast(dp(6)))
     layoutParams?.let { params ->
+      params.flags = params.flags or WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS
       params.x = bubbleX
       params.y = bubbleY
       try {
@@ -708,14 +686,68 @@ class FloatingOverlayController(private val context: Context) {
     scheduleAutoDim()
   }
 
+  private fun dockAndDimBubbleOnEdge() {
+    if (isExpanded || !isShowing) return
+    val bubble = bubbleView ?: return
+    val params = layoutParams ?: return
+    val (screenW, _) = currentScreenSize()
+    val bubbleW = bubble.bubbleWidthPx
+    val centerX = params.x + (bubbleW / 2)
+    val dockLeft = centerX < (screenW / 2)
+    val tuckedX = if (dockLeft) -(bubbleW / 2) else (screenW - (bubbleW / 2))
+
+    isTuckedOnEdge = true
+    bubble.setDimmed(true)
+    bubble.animate()
+      .alpha(0.28f)
+      .setDuration(300L)
+      .start()
+
+    animateWindowX(fromX = params.x, toX = tuckedX, durationMs = 300L)
+  }
+
   private fun wakeBubble() {
     mainHandler.removeCallbacks(dimBubbleRunnable)
-    bubbleView?.animate()
-      ?.alpha(1f)
-      ?.scaleX(1f)
-      ?.scaleY(1f)
-      ?.setDuration(150L)
-      ?.start()
+    val bubble = bubbleView ?: return
+    bubble.setDimmed(false)
+    bubble.animate()
+      .alpha(1f)
+      .setDuration(150L)
+      .start()
+
+    val params = layoutParams ?: return
+    val (screenW, _) = currentScreenSize()
+    val bubbleW = bubble.bubbleWidthPx
+    val minVisibleX = dp(8)
+    val maxVisibleX = (screenW - bubbleW - dp(8)).coerceAtLeast(minVisibleX)
+
+    if (isTuckedOnEdge || params.x < minVisibleX || params.x > maxVisibleX) {
+      val untuckTargetX = if ((params.x + bubbleW / 2) < (screenW / 2)) minVisibleX else maxVisibleX
+      isTuckedOnEdge = false
+      bubbleX = untuckTargetX
+      animateWindowX(fromX = params.x, toX = untuckTargetX, durationMs = 160L)
+    }
+  }
+
+  private fun animateWindowX(fromX: Int, toX: Int, durationMs: Long) {
+    slideAnimator?.cancel()
+    if (fromX == toX) return
+    val animator = ValueAnimator.ofInt(fromX, toX).apply {
+      duration = durationMs
+      interpolator = DecelerateInterpolator()
+      addUpdateListener { anim ->
+        val params = layoutParams ?: return@addUpdateListener
+        val root = rootContainer ?: return@addUpdateListener
+        if (!isShowing || isExpanded) return@addUpdateListener
+        params.x = anim.animatedValue as Int
+        try {
+          windowManager.updateViewLayout(root, params)
+        } catch (_: Throwable) {
+        }
+      }
+    }
+    slideAnimator = animator
+    animator.start()
   }
 
   private fun scheduleAutoDim() {
@@ -742,7 +774,10 @@ class FloatingOverlayController(private val context: Context) {
       val root = rootContainer ?: return@setOnTouchListener false
       when (event.actionMasked) {
         MotionEvent.ACTION_DOWN -> {
-          if (!isPanelHeader) wakeBubble()
+          if (!isPanelHeader) {
+            slideAnimator?.cancel()
+            wakeBubble()
+          }
           downX = params.x
           downY = params.y
           touchStartRawX = event.rawX
@@ -758,7 +793,8 @@ class FloatingOverlayController(private val context: Context) {
           }
           if (dragging) {
             val (screenW, screenH) = currentScreenSize()
-            val maxW = (screenW - dp(54)).coerceAtLeast(dp(60))
+            val viewW = if (isPanelHeader) dp(54) else (bubbleView?.bubbleWidthPx ?: dp(60))
+            val maxW = (screenW - viewW).coerceAtLeast(dp(60))
             val maxH = (screenH - dp(80)).coerceAtLeast(dp(80))
             val nx = (downX + dx).coerceIn(0, maxW)
             val ny = (downY + dy).coerceIn(dp(24), maxH)
@@ -800,6 +836,12 @@ class FloatingOverlayController(private val context: Context) {
       launch {
         PythonRuntimeManager.runnerStatus.collect { status ->
           updateStatusAppearance(status)
+        }
+      }
+      launch {
+        PythonRuntimeManager.isVipActive.collect { vip ->
+          bubbleView?.setVipMode(vip)
+          updateStatusAppearance(PythonRuntimeManager.runnerStatus.value)
         }
       }
       launch {
@@ -854,13 +896,11 @@ class FloatingOverlayController(private val context: Context) {
       RunnerStatus.ERROR -> Color.parseColor("#FB7185")
     }
     val borderColor = if (isVip && status != RunnerStatus.ERROR) Color.parseColor("#FFD166") else ledColor
-    val glyphColor = if (isVip && status != RunnerStatus.ERROR) Color.parseColor("#FFE599") else ledColor
 
-    (bubbleLed?.background as? GradientDrawable)?.setColor(ledColor)
+    bubbleView?.setVipMode(isVip)
+    bubbleView?.setStatus(status)
     (panelLed?.background as? GradientDrawable)?.setColor(ledColor)
-    (bubbleView?.background as? GradientDrawable)?.setStroke(dp(if (isVip) 3 else 2), borderColor)
     (terminalPanel?.background as? GradientDrawable)?.setStroke(dp(if (isVip) 3 else 2), borderColor)
-    bubbleGlyph?.setTextColor(glyphColor)
 
     val appLabel = context.getString(R.string.app_name)
     val prefix = if (isVip) "$appLabel · VIP" else appLabel
